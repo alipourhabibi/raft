@@ -29,6 +29,29 @@ later as its own event.
 This shape makes the node testable in a deterministic simulator, and it
 removes the liveness risk of blocking on a slow peer.
 
+## Simulation
+
+`simulation/` runs the cluster in [detsim](https://github.com/alipourhabibi/detsim).
+Each server is a detsim program on its own machine, named after its raft id
+(`node0`, `node1`, `node2`), with its log and state machine on a volume.
+Each client is a program on its own machine (`client-0` and up). Each seed
+draws its own crashes, pauses, partitions and lossy links, and its own
+clients and commands. The invariants run after every step, and the run ends
+with safety, liveness and failover checks.
+
+```sh
+go run ./cmd/simulation                      # sweep seeds 1..1000
+go run ./cmd/simulation -seed 2 -buggify 50 \
+  -points raft/skip-sync,raft/crash-in-write,raft/crash-mid-append
+                                             # replay one seed, with faults inside writes
+go run ./cmd/simulation -rerun -corpus simulation/testdata/corpus.txt
+scripts/wasmcheck.sh                         # same hashes natively and under GOOS=js GOARCH=wasm
+```
+
+`simulation/testdata/corpus.txt` holds failures a sweep found; they must stay
+fixed. `simulation/testdata/buggify.txt` holds failures that only buggify
+points cause, such as a skipped sync; they must keep failing the same way.
+
 ## Usage
 
 ### 1. Write (Submit)

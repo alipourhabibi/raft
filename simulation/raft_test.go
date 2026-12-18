@@ -1,16 +1,21 @@
 package simulation
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/alipourhabibi/detsim/hunt"
 	"github.com/alipourhabibi/detsim/sim"
+	"github.com/alipourhabibi/detsim/sys"
+	raftpb "github.com/alipourhabibi/raft/gen/go/raft/v1"
 )
 
 func TestMain(m *testing.M) {
@@ -19,10 +24,20 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// testOpts are DefaultOpts with the trace kept, so a failure can dump it
+func testOpts(seed uint64) ClusterOpts {
+	o := DefaultOpts(seed)
+	o.Record = true
+	return o
+}
+
 func dump(t *testing.T, cl *Cluster) {
 	t.Helper()
 	t.Logf("states:\n%s", cl.Sim.StatesString())
-	if err := cl.Sim.Trace().Lanes(os.Stderr, cl.Sim.Nodes()); err != nil {
+	if cl.Rec == nil {
+		return
+	}
+	if err := cl.Readable().Lanes(os.Stderr, cl.Sim.Machines()); err != nil {
 		t.Logf("trace dump failed: %v", err)
 	}
 }
@@ -45,8 +60,8 @@ func runUntilLeader(t *testing.T, cl *Cluster, deadline sim.Time) {
 }
 
 func TestElectsOneLeader(t *testing.T) {
-	cl := New(DefaultOpts(1))
-	runUntilLeader(t, cl, 5_000)
+	cl := New(testOpts(1))
+	runUntilLeader(t, cl, sim.Time(5*sim.Second))
 }
 
 func TestSeedSweep(t *testing.T) {
@@ -56,8 +71,8 @@ func TestSeedSweep(t *testing.T) {
 	for seed := uint64(1); seed <= 200; seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			t.Parallel()
-			cl := New(DefaultOpts(seed))
-			runUntilLeader(t, cl, 5_000)
+			cl := New(testOpts(seed))
+			runUntilLeader(t, cl, sim.Time(5*sim.Second))
 		})
 	}
 }
@@ -65,28 +80,28 @@ func TestSeedSweep(t *testing.T) {
 func TestReplicatesOneEntry(t *testing.T) {
 	commands := []string{"SET X 1", "SET X 2"}
 
-	opts := DefaultOpts(1)
+	opts := testOpts(1)
 	opts.Clients = [][]string{commands}
 	cl := New(opts)
 
 	// run until the client gets an ack for every command
 	wantAcks := len(commands)
-	for cl.Sim.Now() < 10_000 {
+	for cl.Sim.Now() < sim.Time(10*sim.Second) {
 		if err := cl.Sim.Step(100); err != nil {
 			dump(t, cl)
 			t.Fatalf("invariant broken: %v", err)
 		}
-		if ok, _, _ := cl.Sim.History().Counts(); ok >= wantAcks {
+		if ok, _, _ := cl.History().Counts(); ok >= wantAcks {
 			break
 		}
 	}
-	if ok, _, _ := cl.Sim.History().Counts(); ok != wantAcks {
+	if ok, _, _ := cl.History().Counts(); ok != wantAcks {
 		dump(t, cl)
 		t.Fatalf("want %d acks, got %d", wantAcks, ok)
 	}
 
 	// give followers a few heartbeats to learn the commit
-	if err := cl.Sim.RunUntil(cl.Sim.Now() + 500); err != nil {
+	if err := cl.Sim.RunUntil(cl.Sim.Now().Add(500 * sim.Millisecond)); err != nil {
 		dump(t, cl)
 		t.Fatalf("invariant broken: %v", err)
 	}
@@ -101,8 +116,8 @@ func TestReplicatesOneEntry(t *testing.T) {
 
 	var ref []string // the first node's log
 	for _, id := range cl.Servers {
-		d := cl.Sim.Handler(id).(*driver)
-		entries := d.logEntries(cl.Sim.ReadCtx(id))
+		d := cl.Sim.Program(id).(*driver)
+		entries := d.logEntries(cl.Sim.View(id))
 
 		got := make([]string, 0, len(entries))
 		serials := map[string]map[string]bool{} // command -> its serials
@@ -117,7 +132,7 @@ func TestReplicatesOneEntry(t *testing.T) {
 		for c, n := range want {
 			if len(serials[c]) != n {
 				dump(t, cl)
-				t.Fatalf("node %d log %v has %q under %d serials, want %d", id, got, c, len(serials[c]), n)
+				t.Fatalf("node %s log %v has %q under %d serials, want %d", id, got, c, len(serials[c]), n)
 			}
 		}
 
@@ -127,7 +142,7 @@ func TestReplicatesOneEntry(t *testing.T) {
 		}
 		if !slices.Equal(got, ref) {
 			dump(t, cl)
-			t.Fatalf("node %d log %v, want %v", id, got, ref)
+			t.Fatalf("node %s log %v, want %v", id, got, ref)
 		}
 	}
 	t.Logf("log: %v", ref)
@@ -136,30 +151,30 @@ func TestReplicatesOneEntry(t *testing.T) {
 func TestReadAfterWrite(t *testing.T) {
 	commands := []string{"SET X 1", "SET X 2", "GET X"}
 
-	opts := DefaultOpts(1)
+	opts := testOpts(1)
 	opts.Clients = [][]string{commands}
 	cl := New(opts)
 
 	// run until every command is acked
 	wantAcks := len(commands)
-	for cl.Sim.Now() < 10_000 {
+	for cl.Sim.Now() < sim.Time(10*sim.Second) {
 		if err := cl.Sim.Step(100); err != nil {
 			dump(t, cl)
 			t.Fatalf("invariant broken: %v", err)
 		}
-		if ok, _, _ := cl.Sim.History().Counts(); ok >= wantAcks {
+		if ok, _, _ := cl.History().Counts(); ok >= wantAcks {
 			break
 		}
 	}
-	if ok, _, _ := cl.Sim.History().Counts(); ok != wantAcks {
+	if ok, _, _ := cl.History().Counts(); ok != wantAcks {
 		dump(t, cl)
 		t.Fatalf("want %d acks, got %d", wantAcks, ok)
 	}
 
 	// the read saw the last write
-	var read *sim.Op
-	for _, op := range cl.Sim.History().Ops() {
-		if op.Kind == opGet && op.Outcome == sim.Ok {
+	var read *hunt.Op
+	for _, op := range cl.History().Ops() {
+		if op.Kind == opGet && op.Outcome == hunt.Ok {
 			op := op
 			read = &op
 		}
@@ -174,17 +189,17 @@ func TestReadAfterWrite(t *testing.T) {
 	}
 
 	// give followers time to apply
-	if err := cl.Sim.RunUntil(cl.Sim.Now() + 500); err != nil {
+	if err := cl.Sim.RunUntil(cl.Sim.Now().Add(500 * sim.Millisecond)); err != nil {
 		dump(t, cl)
 		t.Fatalf("invariant broken: %v", err)
 	}
 
 	// every server applied the writes: X is the last value written
 	for _, id := range cl.Servers {
-		b, ok := cl.Sim.Get(id, prefixSM+"X")
+		b, ok := cl.Sim.Volume(string(id)).Get(prefixSM + "X")
 		if !ok || string(b) != "2" {
 			dump(t, cl)
-			t.Fatalf("node %d: X = %q (found=%v), want \"2\"", id, b, ok)
+			t.Fatalf("node %s: X = %q (found=%v), want \"2\"", id, b, ok)
 		}
 	}
 }
@@ -200,9 +215,9 @@ func TestFaultSweep(t *testing.T) {
 	// go run ./cmd/simulation, which sweeps 1000
 	var mu sync.Mutex
 	var failovers []sim.Duration
-	f, _ := sim.Sweep(1, 201, FaultPlan(Servers, Until, 0, true), func(seed uint64) (*sim.Sim, *Cluster) {
-		opts := DefaultOpts(seed)
-		opts.Clients = Workload(seed)
+	f, _ := hunt.Sweep(1, 201, withSetup(FaultPlan(Servers, Until, 0, true), sweepOpts), func(seed uint64, record bool) (*sim.Sim, *Cluster) {
+		opts := sweepOpts(seed)
+		opts.Record = record
 		cl := Prepare(opts)
 		return cl.Sim, cl
 	}, func(_ *sim.Sim, cl *Cluster) error {
@@ -219,9 +234,9 @@ func TestFaultSweep(t *testing.T) {
 
 	// one seed can be slow, a split vote needs another round, but the
 	// usual failover is one election timeout
-	if m := Median(failovers); m > ElectionTimeoutMax {
+	if m := Median(failovers); m > ElectionTimeout {
 		t.Fatalf("failover takes %dms in the middle seed, more than the %dms election timeout",
-			m, ElectionTimeoutMax)
+			m/sim.Millisecond, ElectionTimeoutMax)
 	}
 }
 
@@ -231,10 +246,14 @@ func TestMemoryRepo(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow")
 	}
-	f, _ := sim.Sweep(1, 51, FaultPlan(Servers, Until, 0, false), func(seed uint64) (*sim.Sim, *Cluster) {
-		opts := DefaultOpts(seed)
+	memOpts := func(seed uint64) ClusterOpts {
+		opts := sweepOpts(seed)
 		opts.Repo = RepoMemory
-		opts.Clients = Workload(seed)
+		return opts
+	}
+	f, _ := hunt.Sweep(1, 51, withSetup(FaultPlan(Servers, Until, 0, false), memOpts), func(seed uint64, record bool) (*sim.Sim, *Cluster) {
+		opts := memOpts(seed)
+		opts.Record = record
 		cl := Prepare(opts)
 		return cl.Sim, cl
 	}, func(_ *sim.Sim, cl *Cluster) error {
@@ -246,19 +265,34 @@ func TestMemoryRepo(t *testing.T) {
 	}
 }
 
+// sweepOpts are the options of a seed in a sweep: its own workload
+func sweepOpts(seed uint64) ClusterOpts {
+	opts := DefaultOpts(seed)
+	opts.Clients = Workload(seed)
+	return opts
+}
+
+// withSetup gives every plan gen makes the cluster's setup, as Sweep wants
+func withSetup(gen func(uint64, sim.Rand) *hunt.Plan, opts func(uint64) ClusterOpts) func(uint64, sim.Rand) *hunt.Plan {
+	return func(seed uint64, r sim.Rand) *hunt.Plan {
+		p := gen(seed, r)
+		p.Setup = Setup(opts(seed))
+		return p
+	}
+}
+
 // TestCorpus replays every seed in testdata/corpus.txt with the plan saved
 // for it. Those are failures a sweep found: once fixed they must stay fixed.
 // Add to it with: go run ./cmd/simulation -corpus simulation/testdata/corpus.txt
 func TestCorpus(t *testing.T) {
-	f, err := os.Open("testdata/corpus.txt")
+	b, err := os.ReadFile("testdata/corpus.txt")
 	if errors.Is(err, os.ErrNotExist) {
 		t.Skip("no corpus yet")
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries, err := sim.LoadCorpus(f)
-	f.Close()
+	entries, err := hunt.LoadCorpus(bytes.NewReader(b))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,14 +304,135 @@ func TestCorpus(t *testing.T) {
 			if plan == nil {
 				plan = FaultPlan(Servers, Until, 0, true)(e.Seed, sim.NewStream(e.Seed, sim.StreamFault))
 			}
-			opts := DefaultOpts(e.Seed)
-			opts.Clients = Workload(e.Seed)
-			cl := Prepare(opts)
-			cl.Sim.StartWith(plan)
+			cl := Prepare(sweepOpts(e.Seed))
+			cl.Run(plan)
 			if err := cl.Check(Until); err != nil {
 				t.Fatalf("still fails: %v\nfound as: %s\nreplay: go run ./cmd/simulation -seed %d",
 					err, e.Reason, e.Seed)
 			}
 		})
+	}
+}
+
+// TestBuggifyCorpus replays testdata/buggify.txt: failures that buggify
+// points cause, such as a skipped sync. No raft survives those, so each seed
+// must still fail with the error it was saved with. One that passes means
+// the harness stopped finding it.
+// Add to it with: go run ./cmd/simulation -seed N -buggify 50 -points ... -corpus simulation/testdata/buggify.txt
+func TestBuggifyCorpus(t *testing.T) {
+	f, err := os.Open("testdata/buggify.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := hunt.LoadCorpus(f)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// protobuf's text form changes its spacing from build to build
+	norm := func(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+	for _, e := range entries {
+		t.Run(fmt.Sprintf("seed=%d", e.Seed), func(t *testing.T) {
+			t.Parallel()
+			cl := Prepare(sweepOpts(e.Seed))
+			cl.Run(e.Plan)
+			err := cl.Check(Until)
+			if err == nil {
+				t.Fatalf("passes, was: %s", e.Reason)
+			}
+			got, _, _ := strings.Cut(err.Error(), "\n")
+			if norm(got) != norm(e.Reason) {
+				t.Fatalf("fails another way:\n got %s\nwant %s", got, e.Reason)
+			}
+		})
+	}
+}
+
+// the same seed and plan give the same run
+func TestSameSeedSameHash(t *testing.T) {
+	for _, seed := range []uint64{1, 2, 3} {
+		var hashes [2]uint64
+		for i := range hashes {
+			plan := FaultPlan(Servers, Until, 50, true, BuggifySkipSync, BuggifyCrashInWrite)(seed, sim.NewStream(seed, sim.StreamFault))
+			cl := Prepare(sweepOpts(seed))
+			cl.Run(plan)
+			_ = cl.Check(Until) // pass or fail, both runs must agree
+			hashes[i] = cl.Sim.Hash()
+		}
+		if hashes[0] != hashes[1] {
+			t.Fatalf("seed %d: hash %x, then %x", seed, hashes[0], hashes[1])
+		}
+	}
+}
+
+// A restarted server keeps its address: the others reach it again with no
+// change, and it catches up on what it missed.
+func TestRestartKeepsAddress(t *testing.T) {
+	opts := testOpts(1)
+	opts.Clients = [][]string{{"SET X 1", "SET X 2", "SET X 3", "SET X 4"}}
+	cl := New(opts)
+
+	runUntilLeader(t, cl, sim.Time(5*sim.Second))
+	var down sys.Addr
+	for _, id := range cl.Servers {
+		if snap, ok := cl.Sim.Program(id).(*driver).snapshot(cl.Sim.View(id)); ok && snap.Role != raftpb.Role_LEADER {
+			down = id
+			break
+		}
+	}
+	cl.Sim.Submit(cl.Sim.Now(), sim.Crash{Machine: down, Downtime: 2 * sim.Second})
+
+	// the client's writes commit on the other two while it is down
+	if err := cl.RunUntilAcks(len(opts.Clients[0]), cl.Sim.Now().Add(2*sim.Second)); err != nil {
+		dump(t, cl)
+		t.Fatal(err)
+	}
+	if cl.Sim.Up(down) {
+		t.Fatalf("%s is up before its downtime ended", down)
+	}
+	if err := cl.Sim.RunUntil(cl.Sim.Now().Add(3 * sim.Second)); err != nil {
+		dump(t, cl)
+		t.Fatal(err)
+	}
+
+	for _, m := range cl.Sim.World().Machines {
+		if m.Name == down && m.Incarnation != 2 {
+			t.Fatalf("%s is incarnation %d, want 2", down, m.Incarnation)
+		}
+	}
+	if err := cl.CheckAckedWrites(true); err != nil {
+		dump(t, cl)
+		t.Fatalf("%s did not catch up after its restart: %v", down, err)
+	}
+	if err := cl.CheckStateMachineApplied("X", "4"); err != nil {
+		dump(t, cl)
+		t.Fatal(err)
+	}
+}
+
+// A client on a partitioned machine gets no reply: none of its operations
+// ends Ok.
+func TestPartitionedClientGetsNoReply(t *testing.T) {
+	opts := testOpts(1)
+	opts.Clients = [][]string{{"SET X 1", "GET X"}}
+	cl := Prepare(opts)
+	cl.Run(&hunt.Plan{Inputs: []hunt.Scheduled{{At: 0, In: sim.Isolate{Machine: ClientAddr(0)}}}})
+
+	if err := cl.Sim.RunUntil(sim.Time(5 * sim.Second)); err != nil {
+		dump(t, cl)
+		t.Fatal(err)
+	}
+	if leaderCount(cl) == 0 {
+		t.Fatal("no leader: the test says nothing about the client")
+	}
+	ops := cl.History().Ops()
+	if len(ops) == 0 {
+		t.Fatal("the client sent nothing")
+	}
+	for _, op := range ops {
+		if op.Outcome == hunt.Ok {
+			t.Fatalf("op %v is ok, but its client is cut off", op)
+		}
 	}
 }

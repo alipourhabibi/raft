@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/alipourhabibi/detsim/hunt"
 	"github.com/alipourhabibi/detsim/sim"
+	"github.com/alipourhabibi/detsim/sys"
+	"github.com/alipourhabibi/detsim/trace"
 	raftpb "github.com/alipourhabibi/raft/gen/go/raft/v1"
 	"github.com/alipourhabibi/raft/internal/config"
 	"github.com/alipourhabibi/raft/internal/raft"
@@ -17,18 +21,22 @@ import (
 )
 
 type Cluster struct {
-	Sim      *sim.Sim
-	NodesInt map[raft.NodeID]int
+	Sim *sim.Sim
 
-	Servers  []int      // sim ids of servers
-	Clients  []int      // sim ids of clients
+	Servers  []sys.Addr // the raft nodes: machine, address and raft id at once
+	Clients  []sys.Addr // client-0 and up, one machine each
 	Commands [][]string // each client's commands
 
-	memo *memo // what the invariants saw over the whole run
+	// Rec keeps every record, for a trace. Nil unless ClusterOpts.Record.
+	Rec *trace.Recorder
+
+	opts    ClusterOpts
+	history *hunt.History
+	memo    *memo // what the invariants saw over the whole run
 
 	// mem is set when the servers use the real memory repository instead of
 	// the sim disk, one per server, kept so the checks can read its log
-	mem map[int]*memory.MemoryDB
+	mem map[sys.Addr]*memory.MemoryDB
 
 	// Failover is how long the last CheckFailover took
 	Failover sim.Duration
@@ -36,86 +44,148 @@ type Cluster struct {
 	healed bool // Check is past the fault phase, see store.crashPoint
 }
 
-// New builds and starts a cluster with no faults.
+// New builds a cluster and submits its setup with no faults.
 func New(opts ClusterOpts) *Cluster {
 	cl := Prepare(opts)
-	cl.Sim.Start()
+	cl.Start()
 	return cl
 }
 
-// Prepare builds a cluster with its invariants but does not start it, so a
-// fault plan can go in with StartWith, or Sweep can start it.
+// Prepare builds a cluster with its invariants but submits nothing, so a
+// fault plan can go in with Run, or Sweep can apply one.
 func Prepare(opts ClusterOpts) *Cluster {
 	if opts.Repo != RepoSim && opts.Repo != RepoMemory {
 		panic(fmt.Sprintf("harness: unknown repo %q", opts.Repo))
 	}
 	simCfg := sim.Config{
-		Seed:          opts.Seed,
-		MaxEvents:     1_000_000,
-		TraceLevel:    sim.TraceHashEventsAndState,
-		TraceKeep:     sim.KeepAll,
-		NetworkConfig: opts.Network,
+		Seed:      opts.Seed,
+		MaxEvents: 1_000_000,
+		HashState: true,
+		StateRecs: true,
+	}
+	var rec *trace.Recorder
+	if opts.Record {
+		rec = trace.NewRecorder(trace.KeepAll)
+		simCfg.Observers = append(simCfg.Observers, rec)
 	}
 
 	cl := Build(simCfg, opts.Nodes, NodeConfigs(opts.Nodes), opts.Clients)
-	cl.Commands = opts.Clients
+	cl.Rec = rec
+	cl.opts = opts
 	if opts.Repo == RepoMemory {
-		cl.mem = map[int]*memory.MemoryDB{}
+		cl.mem = map[sys.Addr]*memory.MemoryDB{}
 	}
-	cl.memo = newMemo()
+	cl.memo = newMemo(cl.Servers)
 	cl.Sim.AddInvariant(cl.memo.check)
 	return cl
 }
 
+// Images the cluster's Loader knows. A server's args are its raft id, a
+// client's its index.
+const (
+	ImageServer = "raft-server"
+	ImageClient = "raft-client"
+)
+
+// ClientAddr is the machine of client i.
+func ClientAddr(i int) sys.Addr {
+	return sys.Addr("client-" + strconv.Itoa(i))
+}
+
+// Build makes the sim and its Loader. Nothing is submitted: Setup is the
+// world. cfg.Loader is replaced.
 func Build(cfg sim.Config, ids []raft.NodeID, cfgs map[raft.NodeID]*config.Config, clients [][]string) *Cluster {
-	nodesMap := map[int]raft.NodeID{}
-	nodesInt := map[raft.NodeID]int{}
-	servers := make([]int, len(ids))
-
-	for id, nodeID := range ids {
-		nodesMap[id] = nodeID
-		nodesInt[nodeID] = id
-		servers[id] = id
+	c := &Cluster{Commands: clients, history: hunt.NewHistory()}
+	servers := map[sys.Addr]bool{}
+	for _, id := range ids {
+		c.Servers = append(c.Servers, sys.Addr(id))
+		servers[sys.Addr(id)] = true
 	}
-
-	clientIDs := make([]int, len(clients))
+	slices.Sort(c.Servers)
+	clientSet := map[sys.Addr]bool{}
 	for i := range clients {
-		clientIDs[i] = len(ids) + i
+		c.Clients = append(c.Clients, ClientAddr(i))
+		clientSet[ClientAddr(i)] = true
 	}
-	all := append(append([]int{}, servers...), clientIDs...)
 
-	c := &Cluster{NodesInt: nodesInt, Servers: servers, Clients: clientIDs}
-
-	factory := func(id int) sim.Handler {
-		if id >= len(ids) {
-			return &clientDriver{
-				id:       id,
-				servers:  servers,
-				ids:      nodesInt,
-				commands: clients[id-len(ids)],
-				history:  c.Sim.History(),
-				sim:      c.Sim,
-			}
+	serverFactory := func(args []byte) sys.Program {
+		id := raft.NodeID(args)
+		ncfg, ok := cfgs[id]
+		if !ok {
+			panic(fmt.Sprintf("harness: no config for server %q", id))
 		}
+		turn := &sys.Turn{}
 		d := &driver{
-			healed:   &c.healed,
-			turn:     &sim.Turn{},
-			cfg:      cfgs[nodesMap[id]],
-			ids:      nodesInt,
-			nodesMap: nodesMap,
+			healed:  &c.healed,
+			turn:    turn,
+			disk:    &disk{turn: turn},
+			cfg:     ncfg,
+			servers: servers,
+			clients: clientSet,
 		}
 		if c.mem != nil {
 			// one memory repo per server, the same one after a restart
-			if c.mem[id] == nil {
-				c.mem[id] = memory.NewMemoryDB(d.cfg)
+			if c.mem[sys.Addr(id)] == nil {
+				c.mem[sys.Addr(id)] = memory.NewMemoryDB(d.cfg)
 			}
-			d.mem = c.mem[id]
+			d.mem = c.mem[sys.Addr(id)]
 		}
 		return d
 	}
 
-	c.Sim = sim.New(cfg, all, factory)
+	clientFactory := func(args []byte) sys.Program {
+		i, err := strconv.Atoi(string(args))
+		if err != nil || i < 0 || i >= len(clients) {
+			panic(fmt.Sprintf("harness: client args %q are no client", args))
+		}
+		return &clientDriver{
+			servers:  c.Servers,
+			commands: clients[i],
+			history:  c.history,
+			sim:      c.Sim,
+		}
+	}
+
+	// the history watches for crashes, which end a client's open operations
+	cfg.Observers = append(slices.Clone(cfg.Observers), c.history)
+	cfg.Loader = sim.Programs{ImageServer: serverFactory, ImageClient: clientFactory}
+	c.Sim = sim.New(cfg)
 	return c
+}
+
+// Setup is the world of a cluster, at time 0: one link config for every
+// pair of machines, then each server and client with a volume named like
+// its machine, mounted as "data".
+func Setup(opts ClusterOpts) []sim.Input {
+	out := []sim.Input{sim.Link{From: "*", To: "*", Config: opts.Network}}
+	boot := func(name sys.Addr, image string, args []byte) {
+		out = append(out, sim.VolumeCreate{Name: string(name)},
+			sim.Boot{Name: name, Image: image, Args: args, Mounts: map[string]string{"data": string(name)}})
+	}
+	for _, id := range slices.Sorted(slices.Values(opts.Nodes)) {
+		boot(sys.Addr(id), ImageServer, []byte(id))
+	}
+	for i := range opts.Clients {
+		boot(ClientAddr(i), ImageClient, []byte(strconv.Itoa(i)))
+	}
+	return out
+}
+
+// Start submits the setup with no faults.
+func (c *Cluster) Start() {
+	c.Run(&hunt.Plan{})
+}
+
+// Run gives p this cluster's setup and submits it. p is not changed.
+func (c *Cluster) Run(p *hunt.Plan) {
+	p = p.Clone()
+	p.Setup = Setup(c.opts)
+	p.Apply(c.Sim)
+}
+
+// History is what the clients saw.
+func (c *Cluster) History() *hunt.History {
+	return c.history
 }
 
 // Repo is which raft repository the servers use.
@@ -128,30 +198,27 @@ type ClusterOpts struct {
 	Repo    string
 	Seed    uint64
 	Nodes   []raft.NodeID
-	Network sim.NetworkConfig
-	Until   sim.Time
+	Network sim.LinkConfig // every link between two machines
 	Clients [][]string
+	Record  bool // keep every record in Cluster.Rec, for a trace
 }
 
 func DefaultOpts(seed uint64) ClusterOpts {
 	return ClusterOpts{
 		Seed:  seed,
 		Nodes: []raft.NodeID{"node0", "node1", "node2"},
-		Network: sim.NetworkConfig{
+		Network: sim.LinkConfig{
 			Delay: sim.DelaySpec{
 				Kind:   sim.DelayUniform,
-				Base:   sim.Duration(5),
-				Spread: sim.Duration(5),
+				Base:   5 * sim.Millisecond,
+				Spread: 5 * sim.Millisecond,
 			},
-			LossPPM:        0,
-			DuplicationPPM: 0,
-			IsReordering:   false,
 		},
-		Until: 5_000,
 	}
 }
 
-// nodeConfigs builds one config per node; Nodes holds the peers.
+// NodeConfigs builds one config per node; Nodes holds the peers. Raft's
+// times are in ms.
 func NodeConfigs(ids []raft.NodeID) map[raft.NodeID]*config.Config {
 	out := map[raft.NodeID]*config.Config{}
 	for _, n := range ids {
@@ -180,19 +247,19 @@ func (c *Cluster) RunUntilAcks(n int, deadline sim.Time) error {
 		if err := c.Sim.Step(100); err != nil {
 			return err
 		}
-		if ok, _, _ := c.Sim.History().Counts(); ok >= n {
+		if ok, _, _ := c.history.Counts(); ok >= n {
 			return nil
 		}
 	}
-	ok, _, _ := c.Sim.History().Counts()
+	ok, _, _ := c.history.Counts()
 	return fmt.Errorf("want %d acks by %d, got %d", n, deadline, ok)
 }
 
 // acked returns the history ops that completed ok, of one kind.
-func (c *Cluster) acked(kind string) []sim.Op {
-	var out []sim.Op
-	for _, op := range c.Sim.History().Ops() {
-		if op.Kind == kind && op.Outcome == sim.Ok {
+func (c *Cluster) acked(kind string) []hunt.Op {
+	var out []hunt.Op
+	for _, op := range c.history.Ops() {
+		if op.Kind == kind && op.Outcome == hunt.Ok {
 			out = append(out, op)
 		}
 	}
@@ -215,7 +282,7 @@ func (c *Cluster) CheckAckedWrites(everywhere bool) error {
 	}
 	for _, op := range c.acked(opSubmit) {
 		info := op.Value.(OpInfo)
-		var on []int
+		var on []sys.Addr
 		for _, id := range c.Servers {
 			for _, e := range c.serverLog(id) {
 				if e.SerialNumber == info.Serial {
@@ -306,21 +373,19 @@ func (c *Cluster) CheckStateMachineApplied(key, want string) error {
 		if !c.Sim.Up(id) {
 			continue // crashed: its state is frozen, not wrong
 		}
-		b, ok := c.Sim.Get(id, prefixSM+key)
+		b, ok := c.Sim.Volume(string(id)).Get(prefixSM + key)
 		if !ok {
-			return fmt.Errorf("node %d: %s is missing, want %q", id, key, want)
+			return fmt.Errorf("node %s: %s is missing, want %q", id, key, want)
 		}
 		if string(b) != want {
-			return fmt.Errorf("node %d: %s = %q, want %q", id, key, b, want)
+			return fmt.Errorf("node %s: %s = %q, want %q", id, key, b, want)
 		}
 	}
 	return nil
 }
 
-// durableLog reads a server's log straight from its disk, so it works for a
-// crashed node too. log[0] is index 1.
 // serverLog is a server's log as its repository has it, also when it is down.
-func (c *Cluster) serverLog(id int) []*raftpb.Entry {
+func (c *Cluster) serverLog(id sys.Addr) []*raftpb.Entry {
 	if c.mem != nil {
 		entries, _ := c.mem[id].GetEntryFromIndex(context.Background(), 0)
 		return entries
@@ -328,21 +393,24 @@ func (c *Cluster) serverLog(id int) []*raftpb.Entry {
 	return durableLog(c.Sim, id)
 }
 
-func durableLog(s *sim.Sim, id int) []*raftpb.Entry {
-	b, ok := s.Get(id, keyLastIndex)
+// durableLog reads a server's log straight from its disk, so it works for a
+// crashed node too. log[0] is index 1.
+func durableLog(s *sim.Sim, id sys.Addr) []*raftpb.Entry {
+	vol := s.Volume(string(id))
+	b, ok := vol.Get(keyLastIndex)
 	if !ok {
 		return nil
 	}
 	last := binary.LittleEndian.Uint64(b)
 	out := make([]*raftpb.Entry, 0, last)
 	for i := uint64(1); i <= last; i++ {
-		b, ok := s.Get(id, logKey(i))
+		b, ok := vol.Get(logKey(i))
 		if !ok {
 			break
 		}
 		e := &raftpb.Entry{}
 		if err := proto.Unmarshal(b, e); err != nil {
-			panic(fmt.Sprintf("harness: node %d log %d: %v", id, i, err))
+			panic(fmt.Sprintf("harness: node %s log %d: %v", id, i, err))
 		}
 		out = append(out, e)
 	}
@@ -352,7 +420,7 @@ func durableLog(s *sim.Sim, id int) []*raftpb.Entry {
 // leaderCount counts the live nodes that believe they are leader.
 func leaderCount(cl *Cluster) int {
 	n := 0
-	for _, snap := range snapshots(cl.Sim) {
+	for _, snap := range snapshots(cl.Sim, cl.Servers) {
 		if snap.Role == raftpb.Role_LEADER {
 			n++
 		}
@@ -360,11 +428,11 @@ func leaderCount(cl *Cluster) int {
 	return n
 }
 
-// Until is how long a seed runs with faults before healing, in fake ms.
-const Until = 10_000
+// Until is how long a seed runs with faults before healing.
+const Until = sim.Time(10 * sim.Second)
 
-// Servers are the sim ids of the servers in DefaultOpts.
-var Servers = []int{0, 1, 2}
+// Servers are the machines of the servers in DefaultOpts.
+var Servers = []sys.Addr{"node0", "node1", "node2"}
 
 // FaultPlan makes the fault plan for one seed: crashes, pauses, partitions
 // and lossy links on the servers only, never more than one server down, so a
@@ -374,12 +442,15 @@ var Servers = []int{0, 1, 2}
 // safe with it once a node crashes.
 //
 // points are the buggify points the seeds pick from, BuggifySkipSync if none.
-func FaultPlan(servers []int, until sim.Time, buggifyPercent int, crashes bool, points ...string) func(uint64, sim.Rand) *sim.Plan {
-	cfg := sim.PlanConfig{
+//
+// The plan has no Setup: Cluster.Run, or Sweep's gen through Setup, gives it
+// one.
+func FaultPlan(servers []sys.Addr, until sim.Time, buggifyPercent int, crashes bool, points ...string) func(uint64, sim.Rand) *hunt.Plan {
+	cfg := hunt.PlanConfig{
 		Until:   until,
-		MeanGap: 300,
+		MeanGap: 300 * sim.Millisecond,
 		MaxDown: 1,
-		Weights: sim.DefaultWeights(),
+		Weights: hunt.DefaultWeights(),
 		// no disk wipes: a voter that loses its disk can vote twice and
 		// forget acked entries, raft is not meant to survive that
 		WipeChance: 0,
@@ -394,8 +465,8 @@ func FaultPlan(servers []int, until sim.Time, buggifyPercent int, crashes bool, 
 		}
 		cfg.BuggifyPercent = buggifyPercent
 	}
-	return func(seed uint64, r sim.Rand) *sim.Plan {
-		return sim.GeneratePlan(cfg, servers, seed, r)
+	return func(seed uint64, r sim.Rand) *hunt.Plan {
+		return hunt.GeneratePlan(cfg, servers, seed, r)
 	}
 }
 
@@ -415,18 +486,18 @@ func (c *Cluster) Check(until sim.Time) error {
 	}
 
 	c.healed = true
-	if err := c.Sim.RunHealed(3000); err != nil {
+	if err := hunt.RunHealed(c.Sim, 3*sim.Second); err != nil {
 		return err
 	}
 	total := 0
 	for _, cmds := range c.Commands {
 		total += len(cmds)
 	}
-	if err := c.RunUntilAcks(total, c.Sim.Now()+20_000); err != nil {
+	if err := c.RunUntilAcks(total, c.Sim.Now().Add(20*sim.Second)); err != nil {
 		return fmt.Errorf("liveness: %w", err)
 	}
 	// a few heartbeats so followers learn the last commit
-	if err := c.Sim.RunUntil(c.Sim.Now() + 1000); err != nil {
+	if err := c.Sim.RunUntil(c.Sim.Now().Add(sim.Second)); err != nil {
 		return err
 	}
 
@@ -456,35 +527,45 @@ func (c *Cluster) Check(until sim.Time) error {
 	}
 
 	// raft with 3 servers must keep going with any 2, so lose the leader
-	d, err := c.CheckFailover(5000)
+	d, err := c.CheckFailover(5 * sim.Second)
 	c.Failover = d
 	return err
 }
 
-// ElectionTimeoutMax is the longest election timeout of every server. After
-// the leader dies, a follower times out within this and should win the
-// election right away, so a failover takes about this long. Much more means
-// the election itself is slow.
+// ElectionTimeoutMax is the longest election timeout of every server, in
+// ms as raft's config has it. After the leader dies, a follower times out
+// within this and should win the election right away, so a failover takes
+// about this long. Much more means the election itself is slow.
 const ElectionTimeoutMax = 300
+
+// ElectionTimeout is ElectionTimeoutMax in sim time.
+const ElectionTimeout = ElectionTimeoutMax * sim.Millisecond
+
+// failoverStep is how often CheckFailover looks for a leader, and so how
+// exact its time is.
+const failoverStep = sim.Millisecond
 
 // CheckFailover crashes the leader for good and waits for the others to elect
 // a new one and commit an entry of its term. It returns how long that took.
 func (c *Cluster) CheckFailover(budget sim.Duration) (sim.Duration, error) {
-	leader := func(minTerm uint64, committed bool) (int, uint64, bool) {
+	leader := func(minTerm uint64, committed bool) (sys.Addr, uint64, bool) {
 		for _, id := range c.Servers {
 			if !c.Sim.Up(id) {
 				continue
 			}
-			d := c.Sim.Handler(id).(*driver)
-			ctx := c.Sim.ReadCtx(id)
-			snap := d.snapshot(ctx)
-			if snap.Role != raftpb.Role_LEADER || snap.Term < minTerm {
+			d, ok := c.Sim.Program(id).(*driver)
+			if !ok {
+				continue
+			}
+			v := c.Sim.View(id)
+			snap, ok := d.snapshot(v)
+			if !ok || snap.Role != raftpb.Role_LEADER || snap.Term < minTerm {
 				continue
 			}
 			if committed {
 				// an entry of its own term is committed, so a majority
 				// really follows it
-				log := d.logEntries(ctx)
+				log := d.logEntries(v)
 				if snap.CommitIndex == 0 || snap.CommitIndex > uint64(len(log)) ||
 					log[snap.CommitIndex-1].Term != snap.Term {
 					continue
@@ -492,32 +573,32 @@ func (c *Cluster) CheckFailover(budget sim.Duration) (sim.Duration, error) {
 			}
 			return id, snap.Term, true
 		}
-		return 0, 0, false
+		return "", 0, false
 	}
 
 	start := c.Sim.Now()
 	old, term, ok := leader(0, true)
-	for ; !ok && c.Sim.Now() < start+sim.Time(budget); old, term, ok = leader(0, true) {
-		if err := c.Sim.RunUntil(c.Sim.Now() + 1); err != nil {
+	for ; !ok && c.Sim.Now() < start.Add(budget); old, term, ok = leader(0, true) {
+		if err := c.Sim.RunUntil(c.Sim.Now().Add(failoverStep)); err != nil {
 			return 0, err
 		}
 	}
 	if !ok {
-		return 0, fmt.Errorf("failover: no leader to crash after %dms", budget)
+		return 0, fmt.Errorf("failover: no leader to crash after %dms", budget/sim.Millisecond)
 	}
 
-	c.Sim.InjectFault(sim.NewCrashFault(old, false, 0)) // stays down
+	c.Sim.Submit(c.Sim.Now(), sim.Crash{Machine: old}) // no downtime: stays down
 	start = c.Sim.Now()
-	for c.Sim.Now() < start+sim.Time(budget) {
-		if err := c.Sim.RunUntil(c.Sim.Now() + 1); err != nil {
+	for c.Sim.Now() < start.Add(budget) {
+		if err := c.Sim.RunUntil(c.Sim.Now().Add(failoverStep)); err != nil {
 			return 0, err
 		}
 		if _, _, ok := leader(term+1, true); ok {
 			return sim.Duration(c.Sim.Now() - start), nil
 		}
 	}
-	return 0, fmt.Errorf("failover: node %d was leader of term %d and crashed, "+
-		"no new leader committed anything in %dms", old, term, budget)
+	return 0, fmt.Errorf("failover: node %s was leader of term %d and crashed, "+
+		"no new leader committed anything in %dms", old, term, budget/sim.Millisecond)
 }
 
 // Median of the durations, 0 for none.

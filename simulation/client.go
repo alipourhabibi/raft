@@ -3,18 +3,18 @@ package simulation
 import (
 	"encoding/binary"
 	"fmt"
-	"io"
 	"strings"
 
+	"github.com/alipourhabibi/detsim/hunt"
 	"github.com/alipourhabibi/detsim/sim"
-	"github.com/alipourhabibi/raft/internal/raft"
+	"github.com/alipourhabibi/detsim/sys"
 )
 
 const (
-	opGet        = "get"
-	opSubmit     = "submit"
-	timerRetry   = "retry"
-	retryAfterMs = 200
+	opGet      = "get"
+	opSubmit   = "submit"
+	timerRetry = "retry"
+	retryAfter = 200 * sys.Millisecond
 
 	keyClientInc  = "client/inc"  // how many times this client started
 	keyClientNext = "client/next" // index of the first command not yet acked
@@ -33,17 +33,6 @@ type ClientSubmit struct {
 	Command string
 }
 
-func (m ClientSubmit) HashInto(w io.Writer) {
-	hashString(w, "csq")
-	hashString(w, m.Serial)
-	hashString(w, m.Command)
-}
-
-func (m ClientSubmit) Equal(other any) bool {
-	o, ok := other.(ClientSubmit)
-	return ok && m == o
-}
-
 type ClientSubmitResp struct {
 	Serial   string
 	Success  bool
@@ -51,33 +40,9 @@ type ClientSubmitResp struct {
 	Err      string // set when raft returned an error (timeout, bad input)
 }
 
-func (m ClientSubmitResp) HashInto(w io.Writer) {
-	hashString(w, "csp")
-	hashString(w, m.Serial)
-	hashBool(w, m.Success)
-	hashString(w, m.LeaderID)
-	hashString(w, m.Err)
-}
-
-func (m ClientSubmitResp) Equal(other any) bool {
-	o, ok := other.(ClientSubmitResp)
-	return ok && m == o
-}
-
 type ClientGet struct {
 	Serial  string
 	Command string // "GET X"
-}
-
-func (m ClientGet) HashInto(w io.Writer) {
-	hashString(w, "cgq")
-	hashString(w, m.Serial)
-	hashString(w, m.Command)
-}
-
-func (m ClientGet) Equal(other any) bool {
-	o, ok := other.(ClientGet)
-	return ok && m == o
 }
 
 type ClientGetResp struct {
@@ -88,29 +53,18 @@ type ClientGetResp struct {
 	Err      string
 }
 
-func (m ClientGetResp) HashInto(w io.Writer) {
-	hashString(w, "cgp")
-	hashString(w, m.Serial)
-	hashBool(w, m.Status)
-	hashString(w, m.Value)
-	hashString(w, m.LeaderID)
-	hashString(w, m.Err)
-}
-
-func (m ClientGetResp) Equal(other any) bool {
-	o, ok := other.(ClientGetResp)
-	return ok && m == o
-}
-
+// clientDriver is a client program, alone on its machine. Its address is
+// its machine's name.
 type clientDriver struct {
-	id       int
-	servers  []int               // sim ids of the raft nodes, sorted
-	ids      map[raft.NodeID]int // raft id -> sim id, for redirects
+	servers  []sys.Addr // the raft nodes, sorted
 	commands []string
-	history  *sim.History
-	sim      *sim.Sim // history uses sim time, node clocks can be skewed
+
+	// harness glue: what the client saw goes in the history, at sim time
+	history *hunt.History
+	sim     *sim.Sim // history uses sim time, node clocks can be skewed
 
 	// next and inc are on disk, the rest is volatile
+	self    sys.Addr
 	inc     uint64 // incarnation, part of every serial
 	next    int    // index into commands of the command in flight
 	target  int    // index into servers
@@ -122,20 +76,24 @@ func (c *clientDriver) key() uint64 {
 	return uint64(c.next)
 }
 
-// OnRestart continues after the last acked command instead of starting over.
+func (c *clientDriver) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+// OnStart continues after the last acked command instead of starting over.
 // The serials carry the incarnation, so a command resent after a crash is a
 // new request: dedup can't ack it for an effect from before it was sent.
-func (c *clientDriver) OnRestart(ctx *sim.Ctx) {
-	inc, _ := getU64(ctx, keyClientInc)
+func (c *clientDriver) OnStart(ctx sys.Ctx) {
+	c.self = ctx.Self()
+	v := ctx.Volume("data")
+	inc, _ := getU64(v, keyClientInc)
 	c.inc = inc + 1
-	next, _ := getU64(ctx, keyClientNext)
+	next, _ := getU64(v, keyClientNext)
 	c.next, c.target, c.pending = int(next), 0, false
-	putU64(ctx, keyClientInc, c.inc)
-	ctx.Sync()
+	putU64(v, keyClientInc, c.inc)
+	v.Sync()
 	c.sendNext(ctx)
 }
 
-func (c *clientDriver) OnTimer(ctx *sim.Ctx, name string) {
+func (c *clientDriver) OnTimer(ctx sys.Ctx, name string) {
 	if name != timerRetry {
 		panic(fmt.Sprintf("client: unknown timer %q", name))
 	}
@@ -151,34 +109,43 @@ func isRead(cmd string) bool {
 	return strings.HasPrefix(strings.ToUpper(cmd), "GET ")
 }
 
-func (c *clientDriver) sendNext(ctx *sim.Ctx) {
+func (c *clientDriver) sendNext(ctx sys.Ctx) {
 	if c.next >= len(c.commands) {
 		return // done
 	}
 	cmd := c.commands[c.next]
-	c.serial = fmt.Sprintf("c%d.%d-%d", c.id, c.inc, c.next)
+	c.serial = fmt.Sprintf("%s.%d-%d", c.self, c.inc, c.next)
 	c.pending = true
 
 	kind := opSubmit
 	if isRead(cmd) {
 		kind = opGet
 	}
-	c.history.InvokeValue(c.sim.Now(), c.id, kind, c.key(), OpInfo{Serial: c.serial, Cmd: cmd})
+	c.history.InvokeValue(c.sim.Now(), c.self, kind, c.key(), OpInfo{Serial: c.serial, Cmd: cmd})
 	c.send(ctx)
 }
 
-func (c *clientDriver) send(ctx *sim.Ctx) {
+func (c *clientDriver) send(ctx sys.Ctx) {
 	cmd := c.commands[c.next]
 	to := c.servers[c.target]
 	if isRead(cmd) {
-		ctx.Send(to, ClientGet{Serial: c.serial, Command: cmd})
+		ctx.Send(to, encode(ClientGet{Serial: c.serial, Command: cmd}))
 	} else {
-		ctx.Send(to, ClientSubmit{Serial: c.serial, Command: cmd})
+		ctx.Send(to, encode(ClientSubmit{Serial: c.serial, Command: cmd}))
 	}
-	ctx.SetTimer(timerRetry, sim.Duration(retryAfterMs))
+	ctx.SetTimer(timerRetry, retryAfter)
 }
 
-func (c *clientDriver) OnMessage(ctx *sim.Ctx, from int, msg sim.Message) {
+func (c *clientDriver) OnMessage(ctx sys.Ctx, from sys.Addr, data []byte) {
+	if c.indexOf(from) < 0 {
+		panic(fmt.Sprintf("client: message from %s, not a server", from))
+	}
+	msg, err := decode(data)
+	if err != nil {
+		panic(fmt.Sprintf("client: from %s: %v", from, err))
+	}
+	ctx.Note(noteDeliver, string(from), describe(msg))
+
 	var serial, leaderID, value string
 	var success, read bool
 
@@ -199,19 +166,21 @@ func (c *clientDriver) OnMessage(ctx *sim.Ctx, from int, msg sim.Message) {
 	case success:
 		if read {
 			info := OpInfo{Serial: c.serial, Cmd: c.commands[c.next], Result: value}
-			c.history.CompleteValue(c.sim.Now(), c.id, c.key(), info)
+			c.history.CompleteValue(c.sim.Now(), c.self, c.key(), info)
 		} else {
-			c.history.Complete(c.sim.Now(), c.id, c.key())
+			c.history.Complete(c.sim.Now(), c.self, c.key())
 		}
 		c.pending = false
 		c.next++
-		putU64(ctx, keyClientNext, uint64(c.next))
-		ctx.Sync()
+		v := ctx.Volume("data")
+		putU64(v, keyClientNext, uint64(c.next))
+		v.Sync()
 		c.sendNext(ctx)
 
 	case leaderID != "":
-		if simID, ok := c.ids[raft.NodeID(leaderID)]; ok {
-			c.target = c.indexOf(simID)
+		// the leader id is its address
+		if i := c.indexOf(sys.Addr(leaderID)); i >= 0 {
+			c.target = i
 		}
 		c.send(ctx)
 
@@ -220,24 +189,23 @@ func (c *clientDriver) OnMessage(ctx *sim.Ctx, from int, msg sim.Message) {
 	}
 }
 
-func (c *clientDriver) indexOf(simID int) int {
+// indexOf is the index of a server in c.servers, -1 if a is none.
+func (c *clientDriver) indexOf(a sys.Addr) int {
 	for i, s := range c.servers {
-		if s == simID {
+		if s == a {
 			return i
 		}
 	}
-	return c.target
+	return -1
 }
 
-func (c *clientDriver) StateDigest(_ *sim.Ctx, w io.Writer) {
-	var b [8]byte
-	binary.LittleEndian.PutUint64(b[:], uint64(c.next))
-	w.Write(b[:])
-	hashBool(w, c.pending)
-	hashString(w, c.serial)
+func (c *clientDriver) AppendDigest(_ sys.View, b []byte) []byte {
+	b = binary.LittleEndian.AppendUint64(b, uint64(c.next))
+	b = appendBool(b, c.pending)
+	return appendString(b, c.serial)
 }
 
-func (c *clientDriver) StateString(_ *sim.Ctx) string {
+func (c *clientDriver) StateString(sys.View) string {
 	return fmt.Sprintf("client next=%d/%d pending=%v target=%d",
 		c.next, len(c.commands), c.pending, c.target)
 }
