@@ -1,0 +1,38 @@
+version 3 engine 1
+# raft simulation, workload v1
+# flags: -buggify="50" -points="raft/skip-sync,raft/crash-in-write,raft/crash-mid-append"
+
+2	invariant broken at t=9436904 #3280: leader node0 of term 3 is missing index 1 (command:"NO OP" term:1), committed in term 1
+	t=1287603 partition a=node0,node2 b=node1
+	t=8931212 crash machine=node0 downtime=1
+	t=9203295 crash machine=node2 downtime=1
+	buggify raft/skip-sync
+11	before heal: acked write "SET Y c1.8" (client-1.1-8) is on 1 servers [node1], want 2
+	t=177750 partition a=node2 b=node0,node1
+	t=313260 crash machine=node2 downtime=621846
+	t=654131 heal rule=0
+	t=2789157 partition a=node0,node1 b=node2
+	t=3068480 heal rule=0
+	t=3198466 isolate machine=node0
+	t=3995069 heal rule=0
+	t=7183939 crash machine=node2 downtime=1
+	t=7637990 pause machine=node0 duration=117559
+	t=8598332 crash machine=node0 downtime=520092
+	t=8873899 partition a=node2 b=node0,node1
+	t=9130683 pause machine=node1 duration=125258
+	t=9469160 heal rule=0
+	buggify raft/crash-in-write
+	buggify raft/skip-sync
+13	invariant broken at t=5965524 #1884: two leaders in term 5: node0 and node1
+	t=230408 degrade from=node0 to=node2 loss=12322 dup=- order=-
+	t=427263 pause machine=node2 duration=87865
+	t=2744463 pause machine=node1 duration=349015
+	t=3344594 crash machine=node2 downtime=607704
+	t=3497642 partition a=node1 b=node0,node2
+	t=4025358 heal rule=0
+	t=4321282 pause machine=node2 duration=290140
+	t=4930485 crash machine=node1 downtime=817196
+	t=5172020 pause machine=node2 duration=528106
+	t=5460145 pause machine=node0 duration=535318
+	buggify raft/crash-in-write
+	buggify raft/skip-sync

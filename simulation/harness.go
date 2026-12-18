@@ -4,9 +4,8 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"io"
 
-	"github.com/alipourhabibi/detsim/sim"
+	"github.com/alipourhabibi/detsim/sys"
 	raftpb "github.com/alipourhabibi/raft/gen/go/raft/v1"
 	"github.com/alipourhabibi/raft/internal/config"
 	"github.com/alipourhabibi/raft/internal/raft"
@@ -30,41 +29,43 @@ const (
 	BuggifyCrashMidAppend = "raft/crash-mid-append"
 )
 
+// driver runs one raft server as a detsim program. Its machine and its
+// address are the raft node id.
 type driver struct {
-	node   *raft.Raft
-	turn   *sim.Turn
+	node   *raft.Raft // nil until OnStart
+	turn   *sys.Turn
+	disk   *disk
 	mem    raftRepo.RaftRepository // nil: the sim disk, see ClusterOpts.Repo
 	healed *bool                   // shared with the cluster, see store.crashPoint
 
-	// kept for OnRestart, which is where the node is built
-	cfg      *config.Config
-	ids      map[raft.NodeID]int
-	nodesMap map[int]raft.NodeID
+	// kept for OnStart, which is where the node is built
+	cfg     *config.Config
+	servers map[sys.Addr]bool // the raft nodes
+	clients map[sys.Addr]bool
 }
 
 type transport struct {
-	turn *sim.Turn
-	ids  map[raft.NodeID]int
+	turn    *sys.Turn
+	servers map[sys.Addr]bool
 }
 
 func (t *transport) Send(_ context.Context, to raft.NodeID, msg raft.Message) {
-	toID, ok := t.ids[to]
-	if !ok {
+	if !t.servers[sys.Addr(to)] {
 		panic(fmt.Sprintf("harness: unknown peer %q", to))
 	}
-	t.turn.Ctx().Send(toID, wire{msg})
+	t.turn.Ctx().Send(sys.Addr(to), encode(msg))
 }
 
-// AddPeer does nothing: every node exists in the sim from the start
+// AddPeer does nothing: every server is booted with the cluster
 func (t *transport) AddPeer(id raft.NodeID, _ string) error {
-	if _, ok := t.ids[id]; !ok {
+	if !t.servers[sys.Addr(id)] {
 		return fmt.Errorf("harness: node %q is not in the sim", id)
 	}
 	return nil
 }
 
 type simRand struct {
-	turn *sim.Turn
+	turn *sys.Turn
 }
 
 func (s simRand) Uint64N(n uint64) uint64 {
@@ -74,23 +75,34 @@ func (s simRand) Uint64N(n uint64) uint64 {
 	return uint64(s.turn.Ctx().Rand().Int64N(int64(n)))
 }
 
-func (d *driver) OnMessage(ctx *sim.Ctx, from int, msg sim.Message) {
+func (d *driver) OnChildExit(sys.Ctx, sys.Addr, sys.Exit) {}
+
+func (d *driver) OnMessage(ctx sys.Ctx, from sys.Addr, data []byte) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
+
+	msg, err := decode(data)
+	if err != nil {
+		panic(fmt.Sprintf("harness: node %s from %s: %v", d.cfg.ID, from, err))
+	}
+	ctx.Note(noteDeliver, string(from), describe(msg)) // outside the hash, see Cluster.Readable
 
 	var raftFrom raft.NodeID
 	var raftMsg raft.Message
 
 	switch m := msg.(type) {
-	case wire: // from another raft node
-		raftFrom = d.nodesMap[from]
-		raftMsg = m.msg
+	case raft.Message:
+		if !d.servers[from] {
+			panic(fmt.Sprintf("harness: node %s got %T from %s, not a server", d.cfg.ID, m, from))
+		}
+		raftFrom = raft.NodeID(from)
+		raftMsg = m
 
-	case ClientSubmit: // from a client node
-		raftMsg = d.submitRequest(from, m)
+	case ClientSubmit:
+		raftMsg = d.submitRequest(d.client(from, m), m)
 
-	case ClientGet: // from a client node
-		raftMsg = d.getRequest(from, m)
+	case ClientGet:
+		raftMsg = d.getRequest(d.client(from, m), m)
 
 	default:
 		panic(fmt.Sprintf("harness: unexpected %T", msg))
@@ -102,18 +114,26 @@ func (d *driver) OnMessage(ctx *sim.Ctx, from int, msg sim.Message) {
 	d.sync(ctx)
 }
 
+// client checks that a client message came from a client.
+func (d *driver) client(from sys.Addr, m any) sys.Addr {
+	if !d.clients[from] {
+		panic(fmt.Sprintf("harness: node %s got %T from %s, not a client", d.cfg.ID, m, from))
+	}
+	return from
+}
+
 // sync makes this turn's writes durable. Raft must persist term, vote and
 // log before it replies, and every reply of this turn leaves only after the
 // callback returns, so one sync at the end covers all of them.
-func (d *driver) sync(ctx *sim.Ctx) {
+func (d *driver) sync(ctx sys.Ctx) {
 	if ctx.Buggify(BuggifySkipSync) {
 		return // reply with the writes still only in memory
 	}
-	ctx.Sync()
+	ctx.Volume("data").Sync()
 }
 
 // submitRequest wraps a client write.
-func (d *driver) submitRequest(client int, m ClientSubmit) raft.SubmitRequest {
+func (d *driver) submitRequest(client sys.Addr, m ClientSubmit) raft.SubmitRequest {
 	return raft.SubmitRequest{
 		Req: &raftpb.SubmitRequest{Command: m.Command, SerialNumber: m.Serial},
 		Reply: func(resp *raftpb.SubmitResponse, err error) {
@@ -124,13 +144,13 @@ func (d *driver) submitRequest(client int, m ClientSubmit) raft.SubmitRequest {
 				out.Success = resp.Success
 				out.LeaderID = resp.LeaderId
 			}
-			d.turn.Ctx().Send(client, out)
+			d.turn.Ctx().Send(client, encode(out))
 		},
 	}
 }
 
 // getRequest wraps a client read.
-func (d *driver) getRequest(client int, m ClientGet) raft.GetRequest {
+func (d *driver) getRequest(client sys.Addr, m ClientGet) raft.GetRequest {
 	return raft.GetRequest{
 		Req: &raftpb.GetRequest{Command: m.Command},
 		Reply: func(resp *raftpb.GetResponse, err error) {
@@ -142,12 +162,17 @@ func (d *driver) getRequest(client int, m ClientGet) raft.GetRequest {
 				out.Value = resp.Value
 				out.LeaderID = resp.LeaderId
 			}
-			d.turn.Ctx().Send(client, out)
+			d.turn.Ctx().Send(client, encode(out))
 		},
 	}
 }
 
-func (d *driver) OnTimer(ctx *sim.Ctx, name string) {
+func (d *driver) tickInterval() sys.Duration {
+	// raft's config is in ms, detsim's time in us
+	return sys.Duration(d.cfg.TickInterval) * sys.Millisecond
+}
+
+func (d *driver) OnTimer(ctx sys.Ctx, name string) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 
@@ -156,20 +181,22 @@ func (d *driver) OnTimer(ctx *sim.Ctx, name string) {
 	}
 
 	d.node.Tick(context.Background())
-	ctx.SetTimer(name, sim.Duration(d.cfg.TickInterval))
+	ctx.SetTimer(name, d.tickInterval())
 	d.sync(ctx)
 }
 
-func (d *driver) OnRestart(ctx *sim.Ctx) {
+// OnStart builds the node from what is on disk. A restarted machine gets a
+// fresh driver, so first boot and restart are the same.
+func (d *driver) OnStart(ctx sys.Ctx) {
 	d.turn.Enter(ctx)
 	defer d.turn.Leave()
 
-	sm, err := statemachine.NewStateMachine(d.cfg, &smRepo{d.turn})
+	sm, err := statemachine.NewStateMachine(d.cfg, &smRepo{d.disk})
 	if err != nil {
 		panic(fmt.Sprintf("harness: state machine: %v", err))
 	}
 
-	var repo raftRepo.RaftRepository = &store{turn: d.turn, healed: d.healed}
+	var repo raftRepo.RaftRepository = &store{disk: d.disk, healed: d.healed}
 	if d.mem != nil {
 		repo = d.mem
 	}
@@ -177,58 +204,73 @@ func (d *driver) OnRestart(ctx *sim.Ctx) {
 		repo,
 		d.cfg,
 		sm,
-		&transport{turn: d.turn, ids: d.ids},
+		&transport{turn: d.turn, servers: d.servers},
 		simRand{turn: d.turn},
 	)
 	if err != nil {
 		panic(fmt.Sprintf("harness: error creating raft node with id %s: %v", d.cfg.ID, err))
 	}
 	d.node = node
-	ctx.SetTimer("tick", sim.Duration(d.cfg.TickInterval))
+	ctx.SetTimer("tick", d.tickInterval())
 	d.sync(ctx)
 }
 
-func (d *driver) StateDigest(ctx *sim.Ctx, w io.Writer) {
-	snap := d.snapshot(ctx)
-
-	var b [8]byte
-	put := func(v uint64) {
-		binary.LittleEndian.PutUint64(b[:], v)
-		w.Write(b[:])
+func (d *driver) AppendDigest(v sys.View, b []byte) []byte {
+	snap, ok := d.snapshot(v)
+	if !ok {
+		return append(b, 0) // booted, OnStart not run yet
 	}
-	put(snap.Term)
-	put(uint64(snap.Role))
-	put(snap.CommitIndex)
-	put(snap.LastApplied)
-	put(snap.LastLogIndex)
-	io.WriteString(w, snap.LeaderID)
+	b = append(b, 1)
+	b = binary.LittleEndian.AppendUint64(b, snap.Term)
+	b = binary.LittleEndian.AppendUint64(b, uint64(snap.Role))
+	b = binary.LittleEndian.AppendUint64(b, snap.CommitIndex)
+	b = binary.LittleEndian.AppendUint64(b, snap.LastApplied)
+	b = binary.LittleEndian.AppendUint64(b, snap.LastLogIndex)
+	return append(b, snap.LeaderID...)
 }
 
-func (d *driver) StateString(ctx *sim.Ctx) string {
-	snap := d.snapshot(ctx)
-
+func (d *driver) StateString(v sys.View) string {
+	snap, ok := d.snapshot(v)
+	if !ok {
+		return "starting"
+	}
 	return fmt.Sprintf("%s term=%d commit=%d applied=%d last=%d leader=%s",
 		snap.Role, snap.Term, snap.CommitIndex,
 		snap.LastApplied, snap.LastLogIndex, snap.LeaderID)
 }
 
-func (d *driver) snapshot(ctx *sim.Ctx) raft.Snapshot {
-	d.turn.Enter(ctx)
-	defer d.turn.Leave()
-
-	snap, err := d.node.Snapshot(context.Background())
-	if err != nil {
-		panic(fmt.Sprintf("harness: snapshot %s: %v", d.cfg.ID, err))
-	}
-	return snap
+// reading runs f with the node's disk read through v.
+func (d *driver) reading(v sys.View, f func()) {
+	d.disk.view = v
+	defer func() { d.disk.view = nil }()
+	f()
 }
 
-func (d *driver) logEntries(ctx *sim.Ctx) []*raftpb.Entry {
-	d.turn.Enter(ctx)
-	defer d.turn.Leave()
-	entries, err := d.node.LogEntries(context.Background())
-	if err != nil {
-		panic(fmt.Sprintf("harness: log %s: %v", d.cfg.ID, err))
+// snapshot is false before OnStart: the machine is up, the node not built.
+func (d *driver) snapshot(v sys.View) (snap raft.Snapshot, ok bool) {
+	if d.node == nil {
+		return raft.Snapshot{}, false
 	}
+	d.reading(v, func() {
+		var err error
+		snap, err = d.node.Snapshot(context.Background())
+		if err != nil {
+			panic(fmt.Sprintf("harness: snapshot %s: %v", d.cfg.ID, err))
+		}
+	})
+	return snap, true
+}
+
+func (d *driver) logEntries(v sys.View) (entries []*raftpb.Entry) {
+	if d.node == nil {
+		return nil
+	}
+	d.reading(v, func() {
+		var err error
+		entries, err = d.node.LogEntries(context.Background())
+		if err != nil {
+			panic(fmt.Sprintf("harness: log %s: %v", d.cfg.ID, err))
+		}
+	})
 	return entries
 }

@@ -2,6 +2,11 @@
 // it. Each seed draws its own faults and its own clients and commands, so a
 // plain run needs no flags to find bugs.
 //
+// Each raft server is a detsim machine named after its raft id (node0,
+// node1, node2) and each client a machine of its own (client-0 and up). The
+// faults hit the servers only. Flags that take a time are in ms; detsim
+// counts in us.
+//
 //	go run ./cmd/simulation                                   sweep seeds 1..1000
 //	go run ./cmd/simulation -corpus simulation/testdata/corpus.txt
 //	                                                          sweep, save what fails
@@ -10,8 +15,12 @@
 //	                                                          replay, save it if it fails
 //	go run ./cmd/simulation -rerun -corpus simulation/testdata/corpus.txt
 //	                                                          run only the saved seeds
+//	go run ./cmd/simulation -seed 325 -hash                   print the run hash of one seed
 //
-// Keep the default flags for the shared corpus: go test replays it with them.
+// Keep the default flags for the shared corpus: go test replays it with them,
+// and every seed in it must pass. Failures that only buggify points cause go
+// in simulation/testdata/buggify.txt instead, saved with the -buggify and
+// -points that found them; go test checks they still fail the same way.
 //
 // Exits 1 on a failure, 2 when a failure does not reproduce.
 package main
@@ -27,7 +36,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/alipourhabibi/detsim/hunt"
 	"github.com/alipourhabibi/detsim/sim"
+	"github.com/alipourhabibi/detsim/trace"
 	"github.com/alipourhabibi/raft/simulation"
 )
 
@@ -38,16 +49,17 @@ var (
 	loss    = flag.Uint("loss", 0, "message loss, parts per million")
 	dup     = flag.Uint("dup", 0, "message duplication, parts per million")
 	reorder = flag.Bool("reorder", false, "allow messages to arrive out of order")
-	until   = flag.Int64("until", simulation.Until, "fake ms with faults, before healing")
+	until   = flag.Int64("until", int64(simulation.Until)/int64(sim.Millisecond), "fake ms with faults, before healing")
 	cmds    = flag.String("cmds", "", "fixed commands instead of the per seed workload: comma separated, ; between clients")
 	faults  = flag.Bool("faults", true, "crash, pause and partition servers")
 	buggify = flag.Int("buggify", 0, "percent of the -points each seed turns on")
 	points  = flag.String("points", simulation.BuggifySkipSync, "buggify points, comma separated: "+
 		simulation.BuggifySkipSync+", "+simulation.BuggifyCrashInWrite+", "+simulation.BuggifyCrashMidAppend)
-	trace  = flag.String("trace", "lanes", "trace on failure: lanes, mermaid, none")
-	corpus = flag.String("corpus", "", "file of failing seeds and their shrunk plans; failures are added to it")
-	rerun  = flag.Bool("rerun", false, "run only the seeds in -corpus")
-	repo   = flag.String("repo", "", `raft repository: "" for the sim disk, "memory" for the memory repo main.go uses (no crashes then, it keeps nothing across one)`)
+	traceKind = flag.String("trace", "lanes", "trace on failure: lanes, mermaid, none")
+	corpus    = flag.String("corpus", "", "file of failing seeds and their shrunk plans; failures are added to it")
+	rerun     = flag.Bool("rerun", false, "run only the seeds in -corpus")
+	hash      = flag.Bool("hash", false, "with -seed: print the seed, the run hash, the event count and ok or fail, and nothing else")
+	repo      = flag.String("repo", "", `raft repository: "" for the sim disk, "memory" for the memory repo main.go uses (no crashes then, it keeps nothing across one)`)
 )
 
 func main() {
@@ -58,6 +70,8 @@ func main() {
 	switch {
 	case *rerun:
 		os.Exit(rerunCorpus())
+	case *hash && *seed != 0:
+		os.Exit(printHash(*seed))
 	case *seed != 0:
 		os.Exit(runOne(*seed))
 	default:
@@ -65,11 +79,16 @@ func main() {
 	}
 }
 
+// untilTime is -until in sim time
+func untilTime() sim.Time {
+	return sim.Time(*until * int64(sim.Millisecond))
+}
+
 func opts(s uint64) simulation.ClusterOpts {
 	o := simulation.DefaultOpts(s)
 	o.Network.LossPPM = uint32(*loss)
-	o.Network.DuplicationPPM = uint32(*dup)
-	o.Network.IsReordering = *reorder
+	o.Network.DupPPM = uint32(*dup)
+	o.Network.Reorder = *reorder
 	o.Repo = *repo
 	o.Clients = simulation.Workload(s)
 	if *cmds != "" {
@@ -81,34 +100,43 @@ func opts(s uint64) simulation.ClusterOpts {
 	return o
 }
 
-func gen(s uint64, r sim.Rand) *sim.Plan {
-	if !*faults {
-		return &sim.Plan{}
+// gen makes the fault plan of a seed, with the cluster's setup, as Sweep
+// applies it.
+func gen(s uint64, r sim.Rand) *hunt.Plan {
+	p := &hunt.Plan{}
+	if *faults {
+		p = simulation.FaultPlan(simulation.Servers, untilTime(), *buggify,
+			*repo != simulation.RepoMemory, strings.Split(*points, ",")...)(s, r)
 	}
-	return simulation.FaultPlan(simulation.Servers, sim.Time(*until), *buggify,
-		*repo != simulation.RepoMemory, strings.Split(*points, ",")...)(s, r)
+	p.Setup = simulation.Setup(opts(s))
+	return p
 }
 
-func planFor(s uint64) *sim.Plan {
+func planFor(s uint64) *hunt.Plan {
 	return gen(s, sim.NewStream(s, sim.StreamFault))
 }
 
-func run(s uint64, p *sim.Plan) (*simulation.Cluster, error) {
-	cl := simulation.Prepare(opts(s))
-	cl.Sim.StartWith(p)
-	return cl, cl.Check(sim.Time(*until))
+// run runs seed s with plan p. record keeps the trace.
+func run(s uint64, p *hunt.Plan, record bool) (*simulation.Cluster, error) {
+	o := opts(s)
+	o.Record = record
+	cl := simulation.Prepare(o)
+	cl.Run(p)
+	return cl, cl.Check(untilTime())
 }
 
 func sweep() int {
 	var mu sync.Mutex
 	var failovers []sim.Duration
-	f, failed := sim.Sweep(*from, *from+*count, gen,
-		func(s uint64) (*sim.Sim, *simulation.Cluster) {
-			cl := simulation.Prepare(opts(s))
+	f, failed := hunt.Sweep(*from, *from+*count, gen,
+		func(s uint64, record bool) (*sim.Sim, *simulation.Cluster) {
+			o := opts(s)
+			o.Record = record
+			cl := simulation.Prepare(o)
 			return cl.Sim, cl
 		},
 		func(_ *sim.Sim, cl *simulation.Cluster) error {
-			err := cl.Check(sim.Time(*until))
+			err := cl.Check(untilTime())
 			if err == nil {
 				mu.Lock()
 				failovers = append(failovers, cl.Failover)
@@ -123,9 +151,10 @@ func sweep() int {
 	if len(failovers) > 0 {
 		slices.Sort(failovers)
 		m := simulation.Median(failovers)
+		ms := func(d sim.Duration) sim.Duration { return d / sim.Millisecond }
 		fmt.Printf("failover after crashing the leader: median %dms, p90 %dms, max %dms (%d seeds)\n",
-			m, failovers[len(failovers)*9/10], failovers[len(failovers)-1], len(failovers))
-		if m > simulation.ElectionTimeoutMax {
+			ms(m), ms(failovers[len(failovers)*9/10]), ms(failovers[len(failovers)-1]), len(failovers))
+		if m > simulation.ElectionTimeout {
 			slow = true
 			fmt.Printf("SLOW: the median failover is over the %dms election timeout\n", simulation.ElectionTimeoutMax)
 		}
@@ -149,23 +178,34 @@ func sweep() int {
 
 func runOne(s uint64) int {
 	plan := planFor(s)
-	if _, err := run(s, plan); err != nil {
-		return report(s, plan, err, []sim.SeedFailure{{Seed: s, Err: err, Plan: plan}})
+	if _, err := run(s, plan, false); err != nil {
+		return report(s, plan, err, []hunt.SeedFailure{{Seed: s, Err: err, Plan: plan}})
 	}
 	fmt.Printf("ok   seed=%d, %d faults\n", s, plan.Len())
 	return 0
 }
 
+// printHash runs one seed and prints what scripts/wasmcheck.sh compares.
+func printHash(s uint64) int {
+	cl, err := run(s, planFor(s), false)
+	result := "ok"
+	if err != nil {
+		result = "fail"
+	}
+	fmt.Printf("%d %016x %d %s\n", s, cl.Sim.Hash(), cl.Sim.EventCount(), result)
+	return 0
+}
+
 // report shrinks the failing plan, prints it with the trace and saves the
 // failures to the corpus.
-func report(s uint64, plan *sim.Plan, failErr error, failed []sim.SeedFailure) int {
+func report(s uint64, plan *hunt.Plan, failErr error, failed []hunt.SeedFailure) int {
 	// smallest plan that still fails the same way
 	want := kind(failErr)
-	small := sim.ShrinkToFixpoint(plan, func(p *sim.Plan) bool {
-		_, err := run(s, p)
+	small := hunt.ShrinkToFixpoint(plan, func(p *hunt.Plan) bool {
+		_, err := run(s, p, false)
 		return err != nil && kind(err) == want
 	})
-	cl, err := run(s, small)
+	cl, err := run(s, small, true)
 	if err == nil {
 		fmt.Fprintf(os.Stderr, "seed %d failed with %v, then passed when run again.\n"+
 			"The run is not deterministic, nothing here can be trusted.\n", s, failErr)
@@ -174,7 +214,7 @@ func report(s uint64, plan *sim.Plan, failErr error, failed []sim.SeedFailure) i
 
 	fmt.Printf("FAIL seed=%d: %v\n\nplan (%d of %d faults):\n%s\n%s\n",
 		s, err, small.Len(), plan.Len(), small, cl.Sim.StatesString())
-	printTrace(cl, *trace)
+	printTrace(cl, *traceKind)
 
 	// save the shrunk plan, with the error it gives, not the full plan's
 	for i := range failed {
@@ -194,8 +234,13 @@ func report(s uint64, plan *sim.Plan, failErr error, failed []sim.SeedFailure) i
 // "before heal". Shrinking keeps it, so it doesn't swap one bug for another.
 func kind(err error) string {
 	var inv *sim.InvariantError
-	if errors.As(err, &inv) {
-		return "invariant"
+	switch {
+	case errors.As(err, &inv):
+		return "invariant: " + simulation.InvariantKind(err)
+	case errors.Is(err, sim.ErrProgramFault), errors.Is(err, sim.ErrHarnessPanic):
+		return "panic"
+	case errors.Is(err, sim.ErrMaxEvents):
+		return "livelock"
 	}
 	k, _, _ := strings.Cut(err.Error(), ":")
 	return k
@@ -206,13 +251,13 @@ func firstLine(err error) string {
 	return line
 }
 
-func saveCorpus(failed []sim.SeedFailure) error {
+func saveCorpus(failed []hunt.SeedFailure) error {
 	if *corpus == "" || len(failed) == 0 {
 		return nil
 	}
-	var old []sim.SeedEntry
+	var old []hunt.SeedEntry
 	if f, err := os.Open(*corpus); err == nil {
-		old, err = sim.LoadCorpus(f)
+		old, err = hunt.LoadCorpus(f)
 		f.Close()
 		if err != nil {
 			return fmt.Errorf("%s is unreadable, not overwriting it: %w", *corpus, err)
@@ -225,7 +270,7 @@ func saveCorpus(failed []sim.SeedFailure) error {
 	defer f.Close()
 	header := fmt.Sprintf("raft simulation, workload v%d\nflags:%s",
 		simulation.WorkloadVersion, nonDefaultFlags())
-	if err := sim.SaveCorpus(f, header, sim.MergeCorpus(old, failed)); err != nil {
+	if err := hunt.SaveCorpus(f, header, hunt.MergeCorpus(old, failed)); err != nil {
 		return err
 	}
 	fmt.Printf("saved %d seeds to %s\n", len(failed), *corpus)
@@ -240,7 +285,7 @@ func rerunCorpus() int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
-	entries, err := sim.LoadCorpus(f)
+	entries, err := hunt.LoadCorpus(f)
 	f.Close()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -253,7 +298,7 @@ func rerunCorpus() int {
 		if plan == nil {
 			plan = planFor(e.Seed)
 		}
-		if _, err := run(e.Seed, plan); err != nil {
+		if _, err := run(e.Seed, plan, false); err != nil {
 			bad++
 			fmt.Printf("FAIL seed %-6d %s\n", e.Seed, firstLine(err))
 		} else {
@@ -282,11 +327,12 @@ func nonDefaultFlags() string {
 
 func printTrace(cl *simulation.Cluster, kind string) {
 	var err error
+	rec := cl.Readable()
 	switch kind {
 	case "lanes":
-		err = cl.Sim.Trace().Lanes(os.Stdout, cl.Sim.Nodes())
+		err = rec.Lanes(os.Stdout, cl.Sim.Machines())
 	case "mermaid":
-		err = cl.Sim.Trace().Mermaid(os.Stdout, cl.Sim.Nodes(), sim.MermaidOpts{Anchor: cl.Sim.Nodes()[0]})
+		err = rec.Mermaid(os.Stdout, cl.Sim.Machines(), trace.MermaidOpts{Anchor: cl.Servers[0]})
 	case "none":
 	default:
 		err = fmt.Errorf("unknown trace %q", kind)
