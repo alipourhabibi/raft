@@ -14,12 +14,16 @@ import (
 	"github.com/alipourhabibi/raft/internal/config"
 	repository "github.com/alipourhabibi/raft/internal/repository/raft"
 	"github.com/alipourhabibi/raft/internal/statemachine"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
 var ErrEntryLost = errors.New("entry was replaced by another leader")
+
+// InvalidArgumentError is a client request with missing fields.
+// The gRPC adapter maps it to codes.InvalidArgument.
+type InvalidArgumentError string
+
+func (e InvalidArgumentError) Error() string { return string(e) }
 
 type NodeID string
 
@@ -1058,7 +1062,7 @@ func (r *Raft) tryAdvanceCommitIndex(ctx context.Context) (err error) {
 func (r *Raft) Submit(ctx context.Context, req *raftpb.SubmitRequest, reply func(*raftpb.SubmitResponse, error)) {
 
 	if req.Command == "" || req.SerialNumber == "" {
-		reply(nil, status.Error(codes.InvalidArgument, "Command/SerialNumber not provided"))
+		reply(nil, InvalidArgumentError("Command/SerialNumber not provided"))
 		return
 	}
 
@@ -1143,7 +1147,7 @@ func (r *Raft) Submit(ctx context.Context, req *raftpb.SubmitRequest, reply func
 // heartbeat round to a majority, switch to it if reads matter.
 func (r *Raft) Get(ctx context.Context, req *raftpb.GetRequest, reply func(*raftpb.GetResponse, error)) {
 	if req.Command == "" {
-		reply(nil, status.Error(codes.InvalidArgument, "Command not provided"))
+		reply(nil, InvalidArgumentError("Command not provided"))
 		return
 	}
 
