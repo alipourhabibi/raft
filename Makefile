@@ -8,18 +8,15 @@ PROTOC_GEN_GRPC := protoc-gen-go-grpc
 
 PROTO_FILES   := $(shell find $(PROTO_DIR) -type f -name '*.proto')
 
-GENERATED := $(patsubst $(PROTO_DIR)/%.proto,$(OUT_DIR)/%.pb.go,$(PROTO_FILES)) \
-             $(patsubst $(PROTO_DIR)/%.proto,$(OUT_DIR)/%_grpc.pb.go,$(PROTO_FILES))
-
 .PHONY: all generate clean install-tools help
 
 all: generate
 
-generate: $(GENERATED)
-
-$(OUT_DIR)/%.pb.go $(OUT_DIR)/%_grpc.pb.go: $(PROTO_DIR)/%.proto
-	@echo "Generating $@ from $< ..."
-	@mkdir -p $(dir $@)
+# One protoc call over every proto: not every file has both outputs
+# (raft.proto has only messages, raftgrpc/raft_service.proto only the
+# service), so per-file %.pb.go / %_grpc.pb.go targets do not fit.
+generate:
+	@echo "Generating from $(PROTO_FILES) ..."
 	$(PROTOC) \
 		--proto_path=$(PROTO_DIR) \
 		--proto_path=. \
@@ -27,7 +24,7 @@ $(OUT_DIR)/%.pb.go $(OUT_DIR)/%_grpc.pb.go: $(PROTO_DIR)/%.proto
 		--go_opt=paths=source_relative \
 		--go-grpc_out=$(OUT_DIR) \
 		--go-grpc_opt=paths=source_relative \
-		$<
+		$(PROTO_FILES)
 
 clean:
 	rm -rf $(OUT_DIR)/*

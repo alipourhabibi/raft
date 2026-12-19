@@ -2,16 +2,20 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"time"
 
 	raftpb "github.com/alipourhabibi/raft/gen/go/raft/v1"
+	"github.com/alipourhabibi/raft/gen/go/raft/v1/raftgrpc"
 	"github.com/alipourhabibi/raft/internal/config"
 	"github.com/alipourhabibi/raft/internal/raft"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
 )
 
 type GrpcServer struct {
@@ -20,7 +24,7 @@ type GrpcServer struct {
 }
 
 type raftServer struct {
-	raftpb.UnimplementedRaftServiceServer
+	raftgrpc.UnimplementedRaftServiceServer
 	raft *raft.Raft
 }
 
@@ -115,10 +119,20 @@ func call[Resp any](ctx context.Context, r *raft.Raft, build func(reply func(Res
 	}
 	select {
 	case res := <-ch:
-		return res.resp, res.err
+		return res.resp, toStatus(res.err)
 	case <-ctx.Done():
 		return zero, ctx.Err()
 	}
+}
+
+// toStatus maps core errors to gRPC status codes. Other errors pass through
+// unchanged, so gRPC reports them as codes.Unknown as before.
+func toStatus(err error) error {
+	var invalid raft.InvalidArgumentError
+	if errors.As(err, &invalid) {
+		return status.Error(codes.InvalidArgument, string(invalid))
+	}
+	return err
 }
 
 func NewGrpcServer(
@@ -141,7 +155,7 @@ func (g *GrpcServer) Boot(ctx context.Context) error {
 	}
 
 	grpcServer := grpc.NewServer()
-	raftpb.RegisterRaftServiceServer(grpcServer, g.raftService)
+	raftgrpc.RegisterRaftServiceServer(grpcServer, g.raftService)
 	reflection.Register(grpcServer)
 
 	go func() {

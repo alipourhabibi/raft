@@ -96,17 +96,3 @@ message GetResponse {
 }
 
 message Empty {}
-
-service RaftService {
-  rpc RequestVote(RequestVoteRequest) returns (Empty);
-  rpc RequestVoteReply(RequestVoteResponse) returns (Empty);
-  rpc AppendEntries(AppendEntriesRequest) returns (Empty);
-  rpc AppendEntriesReply(AppendEntriesResponse) returns (Empty);
-
-  rpc ChangeNodes(ChangeNodesRequest) returns (ChangeNodesResponse);
-
-  // Is used for write operations
-  rpc Submit(SubmitRequest) returns (SubmitResponse);
-  // Is used for read operations
-  rpc Get(GetRequest) returns (GetResponse);
-}

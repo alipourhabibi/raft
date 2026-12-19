@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/alipourhabibi/raft/internal/config"
+	"github.com/alipourhabibi/raft/internal/config/envconfig"
 	redisinfra "github.com/alipourhabibi/raft/internal/infrastructure/redis"
 	"github.com/alipourhabibi/raft/internal/raft"
 	raftrep "github.com/alipourhabibi/raft/internal/repository/raft"
@@ -43,7 +43,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
-	config, err := config.NewConfig()
+	config, err := envconfig.Load()
 	if err != nil {
 		slog.Error("failed to load config", "error", err)
 		os.Exit(1)

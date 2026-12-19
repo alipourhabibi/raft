@@ -1,0 +1,24 @@
+syntax = "proto3";
+
+// Same proto package as raft.proto so the wire method names stay
+// /raft.v1.RaftService/*. Separate go_package keeps gRPC out of the
+// message package (raftpb), which the WASM simulation imports.
+package raft.v1;
+
+option go_package = "github.com/alipourhabibi/raft/gen/go/raft/v1/raftgrpc;raftgrpc";
+
+import "raft/v1/raft.proto";
+
+service RaftService {
+  rpc RequestVote(RequestVoteRequest) returns (Empty);
+  rpc RequestVoteReply(RequestVoteResponse) returns (Empty);
+  rpc AppendEntries(AppendEntriesRequest) returns (Empty);
+  rpc AppendEntriesReply(AppendEntriesResponse) returns (Empty);
+
+  rpc ChangeNodes(ChangeNodesRequest) returns (ChangeNodesResponse);
+
+  // Is used for write operations
+  rpc Submit(SubmitRequest) returns (SubmitResponse);
+  // Is used for read operations
+  rpc Get(GetRequest) returns (GetResponse);
+}

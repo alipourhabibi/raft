@@ -8,6 +8,7 @@ import (
 	"time"
 
 	raftpb "github.com/alipourhabibi/raft/gen/go/raft/v1"
+	"github.com/alipourhabibi/raft/gen/go/raft/v1/raftgrpc"
 	"github.com/alipourhabibi/raft/internal/raft"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -23,7 +24,7 @@ type Transport struct {
 }
 
 type peer struct {
-	client raftpb.RaftServiceClient
+	client raftgrpc.RaftServiceClient
 	queue  chan raft.Message
 }
 
@@ -46,7 +47,7 @@ func (t *Transport) AddPeer(id raft.NodeID, addr string) error {
 		return err
 	}
 	p := &peer{
-		client: raftpb.NewRaftServiceClient(conn),
+		client: raftgrpc.NewRaftServiceClient(conn),
 		queue:  make(chan raft.Message, 1024),
 	}
 	t.peers[id] = p
@@ -82,7 +83,7 @@ func (t *Transport) run(id raft.NodeID, p *peer) {
 	}
 }
 
-func (t *Transport) send(ctx context.Context, c raftpb.RaftServiceClient, msg raft.Message) error {
+func (t *Transport) send(ctx context.Context, c raftgrpc.RaftServiceClient, msg raft.Message) error {
 	var err error
 	switch m := msg.(type) {
 	case raft.RequestVoteRequest:

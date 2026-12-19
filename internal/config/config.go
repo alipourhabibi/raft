@@ -1,12 +1,7 @@
 package config
 
-import (
-	"os"
-
-	"github.com/caarlos0/env/v11"
-	"github.com/joho/godotenv"
-)
-
+// Config is a plain struct so the core (and the WASM simulation) can use it
+// without env/.env loading. The env tags are read by internal/config/envconfig.
 type Config struct {
 	Port int `env:"PORT"`
 
@@ -27,24 +22,4 @@ type Config struct {
 	RedisDB       int    `env:"REDIS_DB"`
 
 	DBType string `env:"DB_TYPE"`
-}
-
-func NewConfig() (*Config, error) {
-	env := &Config{}
-	if err := env.load(); err != nil {
-		return nil, err
-	}
-
-	return env, nil
-}
-
-func (e *Config) load() error {
-	if err := godotenv.Load(); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	if err := env.Parse(e); err != nil {
-		return err
-	}
-
-	return nil
 }
