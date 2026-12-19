@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/alipourhabibi/detsim/sys"
 	raftpb "github.com/alipourhabibi/raft/gen/go/raft/v1"
@@ -196,12 +200,8 @@ func (d *driver) OnStart(ctx sys.Ctx) {
 		panic(fmt.Sprintf("harness: state machine: %v", err))
 	}
 
-	var repo raftRepo.RaftRepository = &store{disk: d.disk, healed: d.healed}
-	if d.mem != nil {
-		repo = d.mem
-	}
 	node, err := raft.NewRaftService(
-		repo,
+		d.repo(),
 		d.cfg,
 		sm,
 		&transport{turn: d.turn, servers: d.servers},
@@ -213,6 +213,14 @@ func (d *driver) OnStart(ctx sys.Ctx) {
 	d.node = node
 	ctx.SetTimer("tick", d.tickInterval())
 	d.sync(ctx)
+}
+
+// repo is the node's raft repository: the sim disk, or the memory one.
+func (d *driver) repo() raftRepo.RaftRepository {
+	if d.mem != nil {
+		return d.mem
+	}
+	return &store{disk: d.disk, healed: d.healed}
 }
 
 func (d *driver) AppendDigest(v sys.View, b []byte) []byte {
@@ -273,4 +281,78 @@ func (d *driver) logEntries(v sys.View) (entries []*raftpb.Entry) {
 		}
 	})
 	return entries
+}
+
+// maxInspectRows caps the long tables of Inspect.
+const maxInspectRows = 200
+
+// Inspect shows the node for a person. It only reads, like StateString.
+func (d *driver) Inspect(v sys.View) []sys.Panel {
+	snap, ok := d.snapshot(v)
+	if !ok {
+		return []sys.Panel{{Title: "raft", Kind: "kv", Columns: []string{"key", "value"},
+			Rows: [][]string{{"status", "starting"}}}}
+	}
+	u := func(n uint64) string { return strconv.FormatUint(n, 10) }
+
+	var voted *string
+	d.reading(v, func() {
+		var err error
+		voted, err = d.repo().GetVotedFor(context.Background(), snap.Term)
+		if err != nil {
+			panic(fmt.Sprintf("harness: vote %s: %v", d.cfg.ID, err))
+		}
+	})
+	votedFor := ""
+	if voted != nil {
+		votedFor = *voted
+	}
+	entries := d.logEntries(v)
+	var lastTerm uint64
+	if len(entries) > 0 {
+		lastTerm = entries[len(entries)-1].Term
+	}
+	panels := []sys.Panel{{Title: "raft", Kind: "kv", Columns: []string{"key", "value"}, Rows: [][]string{
+		{"role", snap.Role.String()},
+		{"term", u(snap.Term)},
+		{"voted for", votedFor},
+		{"leader", snap.LeaderID},
+		{"commit index", u(snap.CommitIndex)},
+		{"last applied", u(snap.LastApplied)},
+		{"last log index", u(snap.LastLogIndex)},
+		{"last log term", u(lastTerm)},
+	}}}
+
+	logPanel := sys.Panel{Title: "log", Kind: "table", Columns: []string{"index", "term", "command"}}
+	first := max(0, len(entries)-maxInspectRows)
+	if first > 0 {
+		logPanel.Title = "log (last " + strconv.Itoa(maxInspectRows) + " of " + strconv.Itoa(len(entries)) + ")"
+	}
+	for i, e := range entries[first:] {
+		cmd := e.Command
+		if e.Type != raftpb.EntryType_ENTRY_TYPE_COMMAND {
+			cmd = strings.TrimSpace(e.Type.String() + " " + cmd)
+		}
+		logPanel.Rows = append(logPanel.Rows, []string{u(uint64(first + i + 1)), u(e.Term), cmd})
+	}
+	panels = append(panels, logPanel)
+
+	if snap.Role == raftpb.Role_LEADER {
+		next, match := d.node.Progress()
+		rep := sys.Panel{Title: "replication", Kind: "table", Columns: []string{"peer", "next", "match"}}
+		for _, peer := range slices.Sorted(maps.Keys(next)) {
+			rep.Rows = append(rep.Rows, []string{peer, u(next[peer]), u(match[peer])})
+		}
+		panels = append(panels, rep)
+	}
+
+	sm := sys.Panel{Title: "state machine", Kind: "kv", Columns: []string{"key", "value"}}
+	vol := v.Volume("data")
+	for _, k := range vol.Keys() { // sorted
+		if key, ok := strings.CutPrefix(k, prefixSM); ok {
+			b, _ := vol.Get(k)
+			sm.Rows = append(sm.Rows, []string{key, string(b)})
+		}
+	}
+	return append(panels, sm)
 }

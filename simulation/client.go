@@ -3,6 +3,7 @@ package simulation
 import (
 	"encoding/binary"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/alipourhabibi/detsim/hunt"
@@ -208,6 +209,42 @@ func (c *clientDriver) AppendDigest(_ sys.View, b []byte) []byte {
 func (c *clientDriver) StateString(sys.View) string {
 	return fmt.Sprintf("client next=%d/%d pending=%v target=%d",
 		c.next, len(c.commands), c.pending, c.target)
+}
+
+// Inspect shows the client for a person. It only reads, like StateString.
+func (c *clientDriver) Inspect(v sys.View) []sys.Panel {
+	open := ""
+	if c.pending {
+		open = c.serial + " " + c.commands[c.next] + " to " + string(c.servers[c.target])
+	}
+	client := sys.Panel{Title: "client", Kind: "kv", Columns: []string{"key", "value"}, Rows: [][]string{
+		{"address", string(v.Self())},
+		{"incarnation", strconv.FormatUint(c.inc, 10)},
+		{"next", strconv.Itoa(c.next) + "/" + strconv.Itoa(len(c.commands))},
+		{"open", open},
+	}}
+
+	// the history is the only record of past operations, read it, never add
+	ops := sys.Panel{Title: "ops", Kind: "table", Columns: []string{"serial", "kind", "command", "result"}}
+	for _, op := range c.history.Ops() {
+		if op.Node != v.Self() {
+			continue
+		}
+		info, _ := op.Value.(OpInfo)
+		result := op.Outcome.String()
+		switch {
+		case op.Outcome == hunt.Ok && op.Kind == opGet:
+			result = strconv.Quote(info.Result)
+		case op.Outcome != hunt.Ok && c.pending && info.Serial == c.serial:
+			result = "open" // Ops reports open ops as unknown
+		}
+		ops.Rows = append(ops.Rows, []string{info.Serial, op.Kind, info.Cmd, result})
+	}
+	if n := len(ops.Rows); n > maxInspectRows {
+		ops.Rows = ops.Rows[n-maxInspectRows:]
+		ops.Title = "ops (last " + strconv.Itoa(maxInspectRows) + " of " + strconv.Itoa(n) + ")"
+	}
+	return []sys.Panel{client, ops}
 }
 
 func (m ClientSubmit) String() string {
