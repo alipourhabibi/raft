@@ -24,6 +24,7 @@ const (
 	kindClientSubmitResp
 	kindClientGet
 	kindClientGetResp
+	kindClientRun
 )
 
 var errBadMessage = errors.New("harness: bad message")
@@ -86,6 +87,10 @@ func encode(msg any) []byte {
 		b = appendString(b, m.LeaderID)
 		b = appendString(b, m.Err)
 
+	case ClientRun:
+		b = append(b, kindClientRun)
+		b = appendString(b, m.Command)
+
 	default:
 		panic(fmt.Sprintf("harness: no encoding for %T", msg))
 	}
@@ -137,6 +142,9 @@ func decode(b []byte) (any, error) {
 
 	case kindClientGetResp:
 		out = ClientGetResp{Serial: r.str(), Status: r.bool(), Value: r.str(), LeaderID: r.str(), Err: r.str()}
+
+	case kindClientRun:
+		out = ClientRun{Command: r.str()}
 
 	default:
 		return nil, fmt.Errorf("%w: kind %d", errBadMessage, b[0])
