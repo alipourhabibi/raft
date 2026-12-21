@@ -125,3 +125,21 @@ func TestCodecGarbage(t *testing.T) {
 		}
 	}
 }
+
+func TestDescribe(t *testing.T) {
+	ae := raft.AppendEntriesRequest{Term: 1, LeaderID: "node0", Seq: 3, Entries: []*raftpb.Entry{{Command: "SET X 1", Term: 1}}}
+	want := "AppendEntries term=1 prevIndex=0 prevTerm=0 entries=1 commit=0 seq=3"
+	if got := Describe(encode(ae)); got != want {
+		t.Fatalf("Describe = %q, want %q", got, want)
+	}
+	for _, m := range codecSamples() {
+		if got := Describe(encode(m)); got != describe(m) {
+			t.Fatalf("%#v: Describe = %q, want %q", m, got, describe(m))
+		}
+	}
+	for _, b := range [][]byte{nil, {}, {255}, {kindRequestVote}} {
+		if got := Describe(b); got != Undecodable {
+			t.Fatalf("Describe(%x) = %q, want %q", b, got, Undecodable)
+		}
+	}
+}
