@@ -75,9 +75,15 @@ func Prepare(opts ClusterOpts) *Cluster {
 	if opts.Repo == RepoMemory {
 		cl.mem = map[sys.Addr]*memory.MemoryDB{}
 	}
-	cl.memo = newMemo(cl.Servers)
-	cl.Sim.AddInvariant(cl.memo.check)
+	cl.AddInvariants()
 	return cl
+}
+
+// AddInvariants registers the cluster's safety checks on its Sim, to run
+// after every event. Prepare calls it; a caller of Build calls it once.
+func (c *Cluster) AddInvariants() {
+	c.memo = newMemo(c.Servers)
+	c.Sim.AddInvariant(c.memo.check)
 }
 
 // Images the cluster's Loader knows. A server's args are its raft id, a
@@ -139,10 +145,10 @@ func Build(cfg sim.Config, ids []raft.NodeID, cfgs map[raft.NodeID]*config.Confi
 			panic(fmt.Sprintf("harness: client args %q are no client", args))
 		}
 		return &clientDriver{
-			servers:  c.Servers,
-			commands: clients[i],
-			history:  c.history,
-			sim:      c.Sim,
+			servers: c.Servers,
+			script:  clients[i],
+			history: c.history,
+			sim:     c.Sim,
 		}
 	}
 
@@ -215,6 +221,16 @@ func DefaultOpts(seed uint64) ClusterOpts {
 			},
 		},
 	}
+}
+
+// NodeIDs is n raft ids, node0 and up, for ClusterOpts.Nodes. A caller
+// outside this module cannot name raft.NodeID itself.
+func NodeIDs(n int) []raft.NodeID {
+	out := make([]raft.NodeID, n)
+	for i := range out {
+		out[i] = raft.NodeID("node" + strconv.Itoa(i))
+	}
+	return out
 }
 
 // NodeConfigs builds one config per node; Nodes holds the peers. Raft's

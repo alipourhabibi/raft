@@ -436,3 +436,38 @@ func TestPartitionedClientGetsNoReply(t *testing.T) {
 		}
 	}
 }
+
+// A command sent to a client from the outside runs after its script, and the
+// client still knows it after a crash.
+func TestClientRunFromOutside(t *testing.T) {
+	opts := testOpts(1)
+	opts.Clients = [][]string{{"SET X 1"}}
+	cl := New(opts)
+	acks := func(want int) {
+		t.Helper()
+		if err := cl.RunUntilAcks(want, cl.Sim.Now().Add(10*sim.Second)); err != nil {
+			dump(t, cl)
+			t.Fatal(err)
+		}
+	}
+	acks(1)
+
+	client := ClientAddr(0)
+	cl.Sim.Submit(cl.Sim.Now(), sim.Send{To: client, Data: EncodeClientRun("SET X 2")})
+	acks(2)
+
+	cl.Sim.Submit(cl.Sim.Now(), sim.Crash{Machine: client, Downtime: 100 * sim.Millisecond})
+	if err := cl.Sim.RunUntil(cl.Sim.Now().Add(sim.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := cl.Sim.States()[client], "client next=2/2 pending=false target=0"; got != want {
+		t.Fatalf("client after restart: %q, want %q", got, want)
+	}
+}
+
+func TestNodeIDs(t *testing.T) {
+	got := NodeIDs(3)
+	if want := DefaultOpts(1).Nodes; !slices.Equal(got, want) {
+		t.Fatalf("NodeIDs(3) = %v, want %v", got, want)
+	}
+}

@@ -42,6 +42,8 @@ func codecSamples() []any {
 		ClientGet{Serial: "c3.2-4", Command: "GET X"},
 		ClientGetResp{},
 		ClientGetResp{Serial: "c3.2-4", Status: true, Value: "c0.0 with spaces\x00", LeaderID: "node2", Err: "x"},
+		ClientRun{},
+		ClientRun{Command: "SET X c0.0"},
 	}
 }
 
@@ -105,7 +107,7 @@ func TestCodecGarbage(t *testing.T) {
 			b[i] = byte(r.IntN(256))
 		}
 		if len(b) > 0 {
-			b[0] = byte(r.IntN(int(kindClientGetResp) + 2)) // mostly real kinds
+			b[0] = byte(r.IntN(int(kindClientRun) + 2)) // mostly real kinds
 		}
 		bad = append(bad, b)
 	}

@@ -3,6 +3,7 @@ package simulation
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,7 +20,13 @@ const (
 
 	keyClientInc  = "client/inc"  // how many times this client started
 	keyClientNext = "client/next" // index of the first command not yet acked
+	keyClientRun  = "client/run"  // how many commands came from the outside
 )
+
+// clientRunKey is where the i-th command from the outside is kept.
+func clientRunKey(i uint64) string {
+	return keyClientRun + "/" + strconv.FormatUint(i, 10)
+}
 
 // OpInfo is the Value of a history op: what was sent, and for a read, what
 // came back.
@@ -41,6 +48,17 @@ type ClientSubmitResp struct {
 	Err      string // set when raft returned an error (timeout, bad input)
 }
 
+// ClientRun tells a client, from the outside, to run one more command after
+// its script. It is the only message a client takes from sys.Outside.
+type ClientRun struct {
+	Command string
+}
+
+// EncodeClientRun is the body of a send input that makes a client run cmd.
+func EncodeClientRun(cmd string) []byte {
+	return encode(ClientRun{Command: cmd})
+}
+
 type ClientGet struct {
 	Serial  string
 	Command string // "GET X"
@@ -58,7 +76,8 @@ type ClientGetResp struct {
 // its machine's name.
 type clientDriver struct {
 	servers  []sys.Addr // the raft nodes, sorted
-	commands []string
+	script   []string   // the commands given at build time
+	commands []string   // script, then the commands from the outside
 
 	// harness glue: what the client saw goes in the history, at sim time
 	history *hunt.History
@@ -89,6 +108,12 @@ func (c *clientDriver) OnStart(ctx sys.Ctx) {
 	c.inc = inc + 1
 	next, _ := getU64(v, keyClientNext)
 	c.next, c.target, c.pending = int(next), 0, false
+	c.commands = slices.Clone(c.script)
+	runs, _ := getU64(v, keyClientRun)
+	for i := range runs {
+		b, _ := v.Get(clientRunKey(i))
+		c.commands = append(c.commands, string(b))
+	}
 	putU64(v, keyClientInc, c.inc)
 	v.Sync()
 	c.sendNext(ctx)
@@ -138,6 +163,10 @@ func (c *clientDriver) send(ctx sys.Ctx) {
 }
 
 func (c *clientDriver) OnMessage(ctx sys.Ctx, from sys.Addr, data []byte) {
+	if from == sys.Outside {
+		c.run(ctx, data)
+		return
+	}
 	if c.indexOf(from) < 0 {
 		panic(fmt.Sprintf("client: message from %s, not a server", from))
 	}
@@ -187,6 +216,29 @@ func (c *clientDriver) OnMessage(ctx sys.Ctx, from sys.Addr, data []byte) {
 
 	default:
 		// no hint or an error: wait for the retry timer
+	}
+}
+
+// run takes one more command from the outside. It is kept on disk, so the
+// client still runs it after a crash, and starts it now if nothing is open.
+func (c *clientDriver) run(ctx sys.Ctx, data []byte) {
+	msg, err := decode(data)
+	if err != nil {
+		panic(fmt.Sprintf("client: from the outside: %v", err))
+	}
+	m, ok := msg.(ClientRun)
+	if !ok {
+		panic(fmt.Sprintf("client: %T from the outside", msg))
+	}
+	ctx.Note(noteDeliver, string(sys.Outside), describe(m))
+	v := ctx.Volume("data")
+	runs, _ := getU64(v, keyClientRun)
+	v.Put(clientRunKey(runs), []byte(m.Command))
+	putU64(v, keyClientRun, runs+1)
+	v.Sync()
+	c.commands = append(c.commands, m.Command)
+	if !c.pending {
+		c.sendNext(ctx)
 	}
 }
 
@@ -260,6 +312,10 @@ func (m ClientSubmitResp) String() string {
 		s += " err=" + m.Err
 	}
 	return s
+}
+
+func (m ClientRun) String() string {
+	return fmt.Sprintf("RUN cmd=%q", m.Command)
 }
 
 func (m ClientGet) String() string {
