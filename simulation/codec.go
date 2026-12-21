@@ -300,3 +300,17 @@ func describe(msg any) string {
 	}
 	return fmt.Sprintf("%T", msg)
 }
+
+// Undecodable is what Describe gives for bytes that are no message.
+const Undecodable = "<undecodable>"
+
+// Describe is one line about an encoded message, for the lab's event
+// summary. It only reads data, and bytes that are no message give
+// Undecodable, never a panic.
+func Describe(data []byte) string {
+	msg, err := decode(data)
+	if err != nil {
+		return Undecodable
+	}
+	return describe(msg)
+}
